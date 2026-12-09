@@ -80,6 +80,7 @@ jobs:
           path: |
             release/Mesa-Setup-*.exe
             release/Mesa-Portable-*.exe
+            release/Instalar-Mesa-Entorno-*.exe
 
   build-macos:
     name: macOS (DMG + ZIP)
@@ -136,6 +137,7 @@ jobs:
           path: |
             release/Mesa-linux-*.tar.gz
             release/mesa_*.deb
+            packaging/bootstrap/instalar_y_ejecutar.sh
 
   publish-release:
     name: Publicar GitHub Release

@@ -128,6 +128,34 @@ class PackagingTests(unittest.TestCase):
         self.assertGreater(image.width, 0)
         self.assertGreater(image.height, 0)
 
+    def test_windows_bootstrapper_compiles_and_checks_environment(self):
+        if os.name != "nt":
+            self.skipTest("Prueba específica de Windows")
+        import subprocess
+
+        root = PACKAGING_DIR.parent
+        build_script = PACKAGING_DIR / "bootstrap" / "build_bootstrapper.ps1"
+        built = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(build_script)],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr + built.stdout)
+
+        exe_path = root / "release" / "Instalar-Mesa-Entorno.exe"
+        self.assertTrue(exe_path.is_file())
+        check = subprocess.run(
+            [str(exe_path), "--check-only"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
+        self.assertIn("Proyecto local:", check.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

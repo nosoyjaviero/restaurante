@@ -1,8 +1,9 @@
-﻿param(
+param(
     [switch]$SkipFrontendInstall,
     [switch]$SkipPipInstall,
     [switch]$SkipPortable,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$SkipBootstrapper
 )
 
 $ErrorActionPreference = "Stop"
@@ -132,6 +133,13 @@ try {
         }
         Copy-Item -Force (Join-Path $releaseDir "$portableName.exe") (Join-Path $releaseDir "Mesa.exe")
         Write-Host "Ejecutable portable creado: release\$portableName.exe (y release\Mesa.exe)"
+    }
+
+    if (-not $SkipBootstrapper) {
+        & (Join-Path $root "packaging\bootstrap\build_bootstrapper.ps1")
+        if ($LASTEXITCODE -ne 0) {
+            throw "Falló la creación de release\Instalar-Mesa-Entorno-$version.exe."
+        }
     }
 }
 finally {

@@ -27,9 +27,12 @@ pedidos ni sincroniza cambios mientras no haya conexión.
 
 Los instaladores listos para usar se generan automáticamente en **GitHub Releases** al publicar una etiqueta de versión (por ejemplo `v1.0.0`):
 
-- **Windows**:
+- **Windows (sin código fuente ni dependencias previas)**:
   - `Mesa-Setup-<version>.exe` — Asistente de instalación clásico (accesos directos en escritorio y menú inicio, desinstalador, inicio automático opcional y regla de firewall opcional para red Wi‑Fi privada).
   - `Mesa-Portable-<version>.exe` — Ejecutable portable de un solo archivo sin instalación.
+- **Autoejecutable de requisitos + código fuente (instala Python, Node.js, Git, dependencias y arranca Mesa automáticamente)**:
+  - **Windows**: `Instalar-Mesa-Entorno-<version>.exe` (funciona solo en cualquier PC vacía clonando desde GitHub o usando la carpeta local) o doble clic en `Instalar-Mesa.bat` dentro del repositorio.
+  - **macOS / Linux**: `./packaging/bootstrap/instalar_y_ejecutar.sh` (o doble clic en `Instalar-Mesa.command` en macOS).
 - **macOS**:
   - `Mesa-macOS-<arch>-<version>.dmg` (o `.zip`) — Abre el archivo y arrastra `Mesa.app` a `Aplicaciones`.
 - **Linux**:
