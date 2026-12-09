@@ -85,6 +85,10 @@ try {
         "--collect-all", "cryptography",
         "--collect-all", "PIL",
         "--collect-all", "pystray",
+        "--exclude-module", "numpy",
+        "--exclude-module", "scipy",
+        "--exclude-module", "torch",
+        "--exclude-module", "matplotlib",
         "--specpath", "packaging",
         "--workpath", "packaging\build"
     )

@@ -40,6 +40,10 @@ python3 -m PyInstaller \
   --collect-all cryptography \
   --collect-all PIL \
   --collect-all pystray \
+  --exclude-module numpy \
+  --exclude-module scipy \
+  --exclude-module torch \
+  --exclude-module matplotlib \
   --specpath packaging \
   --workpath "$WORK_DIR" \
   --distpath "$DIST_DIR" \

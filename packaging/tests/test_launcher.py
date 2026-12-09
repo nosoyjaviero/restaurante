@@ -120,6 +120,14 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(os.environ["MESA_LAN_ENABLED"], "false")
                 self.assertEqual(os.environ["MESA_HTTPS"], "false")
 
+    def test_tray_image_loads_without_errors(self):
+        import pystray  # noqa: F401
+
+        image = launcher._load_tray_image()
+        self.assertEqual(image.mode, "RGBA")
+        self.assertGreater(image.width, 0)
+        self.assertGreater(image.height, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
