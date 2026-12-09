@@ -1,0 +1,2205 @@
+import json
+import mimetypes
+import os
+import secrets
+import uuid
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+from PIL import Image, UnidentifiedImageError
+from django.conf import settings
+from django.core import signing
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.http import FileResponse, JsonResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_GET, require_http_methods
+
+from apps.menu.models import MenuProduct, ProductDiscount
+from apps.menu.pricing import effective_price
+from apps.floorplan.models import FloorPlanConfiguration
+from apps.restaurants.models import BusinessProfile
+from apps.common.audit import record_financial_audit
+from apps.common.models import FinancialAuditEvent
+
+from .models import Order, OrderItem, Payment, PaymentReceipt, PaymentRequest, TableAccess, TableSession, WaiterCall
+
+MAX_PAYMENT_PROOF_BYTES = 5 * 1024 * 1024
+PAYMENT_PROOF_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
+ITEM_ACTION_QR_MAX_AGE = 60 * 60 * 24 * 90
+
+
+def _allowed(request, *permissions):
+    return request.user.is_authenticated and (
+        request.user.is_superuser
+        or any(request.user.has_perm(f"restaurants.{permission}") for permission in permissions)
+    )
+
+
+def _json_body(request):
+    try:
+        payload = json.loads(request.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("La solicitud no tiene un formato válido.") from None
+    if not isinstance(payload, dict):
+        raise ValueError("La solicitud no tiene un formato válido.")
+    return payload
+
+
+def _paid_by_order(floor_id, table_id):
+    paid = {}
+    for allocation_list in Payment.objects.filter(floor_id=floor_id, table_id=table_id).values_list("allocations", flat=True):
+        for allocation in allocation_list:
+            order_id = str(allocation.get("orderId", ""))
+            paid[order_id] = paid.get(order_id, Decimal("0.00")) + Decimal(str(allocation["amount"]))
+    return paid
+
+
+def _order_amounts(order, items=None):
+    items = list(items if items is not None else order.items.all())
+    items = [item for item in items if item.approval_status != OrderItem.ApprovalStatus.REJECTED]
+    subtotal = sum((item.unit_price * item.quantity for item in items), Decimal("0.00"))
+    tax_rate = order.tax_rate
+    service_charge_rate = order.service_charge_rate
+    tax = (subtotal * tax_rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    service_charge = (
+        subtotal * service_charge_rate / Decimal("100")
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return {
+        "subtotal": subtotal,
+        "taxRate": tax_rate,
+        "taxAmount": tax,
+        "serviceChargeRate": service_charge_rate,
+        "serviceChargeAmount": service_charge,
+        "total": subtotal + tax + service_charge,
+    }
+
+
+def _has_pending_payment_request(order):
+    session_ids = TableSession.objects.filter(
+        access__floor_id=order.floor_id,
+        access__table_id=order.table_id,
+    ).values_list("pk", flat=True)
+    order_id = str(order.pk)
+    return any(
+        any(str(allocation.get("orderId", "")) == order_id for allocation in payment_request.allocations)
+        for payment_request in PaymentRequest.objects.filter(
+            session_id__in=session_ids,
+            status=PaymentRequest.Status.PENDING,
+        ).only("allocations")
+    )
+
+
+def _pricing_settings():
+    profile = BusinessProfile.get_current()
+    return {
+        "taxEnabled": profile.tax_enabled,
+        "taxRate": float(profile.tax_rate),
+        "serviceChargeEnabled": profile.service_charge_enabled,
+        "serviceChargeRate": float(profile.service_charge_rate),
+    }
+
+
+def _item_action_qr(item, target_status):
+    qr_fields = {
+        OrderItem.Status.COOKING: "prepare_qr_token",
+        OrderItem.Status.READY: "ready_qr_token",
+    }
+    field_name = qr_fields.get(target_status)
+    if field_name is None:
+        raise ValueError("El estado no tiene un código QR de comanda.")
+    payload = {"itemId": item.pk, "status": target_status}
+    token = getattr(item, field_name)
+    if token:
+        try:
+            if signing.loads(
+                token,
+                salt="orders.item-action-qr",
+                max_age=ITEM_ACTION_QR_MAX_AGE,
+            ) == payload:
+                return token
+        except signing.BadSignature:
+            pass
+    token = signing.dumps(payload, salt="orders.item-action-qr", compress=True)
+    setattr(item, field_name, token)
+    item.save(update_fields=[field_name])
+    return token
+
+
+def _serialize_order(order, paid_by_order, kitchen_only=False, include_item_qr=False):
+    items = list(order.items.all())
+    if kitchen_only:
+        items = [
+            item for item in items
+            if item.fulfillment == OrderItem.Fulfillment.KITCHEN
+            and item.approval_status == OrderItem.ApprovalStatus.APPROVED
+        ]
+        amounts = {
+            "subtotal": Decimal("0.00"),
+            "taxRate": Decimal("0.00"),
+            "taxAmount": Decimal("0.00"),
+            "serviceChargeRate": Decimal("0.00"),
+            "serviceChargeAmount": Decimal("0.00"),
+            "total": Decimal("0.00"),
+        }
+    else:
+        amounts = _order_amounts(order, items)
+    total = amounts["total"]
+    paid = Decimal("0.00") if kitchen_only else min(total, paid_by_order.get(str(order.pk), Decimal("0.00")))
+    return {
+        "id": str(order.pk),
+        "floorId": order.floor_id,
+        "floorName": order.floor_name,
+        "tableId": order.table_id,
+        "tableName": order.table_name,
+        "orderType": order.order_type,
+        "seatIndex": order.seat_index,
+        "sessionId": str(order.session_id) if order.session_id else None,
+        "sessionStatus": order.session.status if order.session_id else None,
+        "isApproved": order.is_approved,
+        "customer": order.customer,
+        "createdAt": order.created_at.isoformat(),
+        "isVoided": order.is_voided,
+        "subtotal": float(amounts["subtotal"]),
+        "taxRate": float(amounts["taxRate"]),
+        "taxAmount": float(amounts["taxAmount"]),
+        "serviceChargeRate": float(amounts["serviceChargeRate"]),
+        "serviceChargeAmount": float(amounts["serviceChargeAmount"]),
+        "total": float(total),
+        "paid": float(paid),
+        "balanceDue": float(total - paid),
+        "items": [
+            {
+                "id": str(item.pk),
+                "productId": str(item.product_id or ""),
+                "name": item.name,
+                "quantity": item.quantity,
+                "unitPrice": 0.0 if kitchen_only else float(item.unit_price),
+                "originalUnitPrice": 0.0 if kitchen_only else float(item.original_unit_price or item.unit_price),
+                "discountAmount": 0.0 if kitchen_only else float(item.discount_amount),
+                "fulfillment": item.fulfillment,
+                "status": item.status,
+                "approvalStatus": item.approval_status,
+                "approvalReason": item.approval_reason,
+                "readySource": item.ready_source or None,
+                "readyBy": (
+                    item.ready_by.get_full_name().strip() or item.ready_by.get_username()
+                    if item.ready_by_id
+                    else None
+                ),
+                "readyAt": item.ready_at.isoformat() if item.ready_at else None,
+                **({
+                    "prepareQrToken": _item_action_qr(item, OrderItem.Status.COOKING),
+                    "readyQrToken": _item_action_qr(item, OrderItem.Status.READY),
+                } if include_item_qr and item.fulfillment == OrderItem.Fulfillment.KITCHEN else {}),
+            }
+            for item in items
+        ],
+    }
+
+
+def _orders_for_table(
+    floor_id,
+    table_id,
+    session=None,
+    kitchen_only=False,
+    active_sessions_only=False,
+    active_orders_only=False,
+    unpaid_only=False,
+    include_item_qr=False,
+):
+    queryset = Order.objects.filter(floor_id=floor_id, table_id=table_id, is_voided=False)
+    if session is not None:
+        queryset = queryset.filter(session=session)
+    if active_sessions_only:
+        queryset = queryset.filter(session__status=TableSession.Status.OPEN)
+    if active_orders_only:
+        queryset = _active_table_order_queryset(queryset)
+    if kitchen_only:
+        queryset = queryset.filter(
+            items__approval_status=OrderItem.ApprovalStatus.APPROVED,
+        ).distinct()
+    orders = list(queryset.select_related("session").prefetch_related("items").order_by("created_at"))
+    paid = _paid_by_order(floor_id, table_id)
+    serialized = [
+        _serialize_order(order, paid, kitchen_only=kitchen_only, include_item_qr=include_item_qr)
+        for order in orders
+    ]
+    if kitchen_only:
+        serialized = [order for order in serialized if order["items"]]
+    if unpaid_only:
+        serialized = [
+            order for order in serialized
+            if order["balanceDue"] > 0
+            or any(item["approvalStatus"] == OrderItem.ApprovalStatus.REJECTED for item in order["items"])
+        ]
+    return serialized
+
+
+def _active_table_order_queryset(queryset):
+    return queryset.filter(
+        Q(session__status=TableSession.Status.OPEN)
+        | Q(session__isnull=True, created_at__date=timezone.localdate())
+    )
+
+
+def _expire_pending_payment_requests(session_ids, actor, closed_at, reason):
+    PaymentRequest.objects.filter(
+        session_id__in=session_ids,
+        status=PaymentRequest.Status.PENDING,
+    ).update(
+        status=PaymentRequest.Status.REJECTED,
+        reviewed_at=closed_at,
+        reviewed_by=actor,
+        rejection_reason=reason,
+    )
+
+
+def _rollover_table_session_if_settled(floor_id, table_id, actor):
+    open_sessions = list(
+        TableSession.objects.select_for_update()
+        .filter(
+            access__floor_id=floor_id,
+            access__table_id=table_id,
+            status=TableSession.Status.OPEN,
+        )
+        .select_related("access")
+    )
+    if not open_sessions:
+        return False
+
+    session_ids = [session.pk for session in open_sessions]
+    orders = list(
+        Order.objects.select_for_update()
+        .filter(floor_id=floor_id, table_id=table_id, is_voided=False)
+        .filter(
+            Q(session_id__in=session_ids)
+            | Q(session__isnull=True, created_at__date=timezone.localdate())
+        )
+        .prefetch_related("items")
+    )
+    if not orders:
+        return False
+
+    paid = _paid_by_order(floor_id, table_id)
+    if any(
+        _order_amounts(order)["total"] > paid.get(str(order.pk), Decimal("0.00"))
+        for order in orders
+    ):
+        return False
+
+    closed_at = timezone.now()
+    session_ids = [session.pk for session in open_sessions]
+    TableSession.objects.filter(pk__in=session_ids).update(
+        status=TableSession.Status.CLOSED,
+        closed_at=closed_at,
+        closed_by=actor,
+    )
+    WaiterCall.objects.filter(
+        session_id__in=session_ids,
+        status=WaiterCall.Status.PENDING,
+    ).update(status=WaiterCall.Status.EXPIRED)
+    _expire_pending_payment_requests(
+        session_ids,
+        actor,
+        closed_at,
+        "La cuenta se pagó y la sesión se reinició antes de revisar esta solicitud.",
+    )
+    for access in TableAccess.objects.select_for_update().filter(
+        floor_id=floor_id,
+        table_id=table_id,
+        enabled=True,
+    ):
+        TableSession.objects.get_or_create(
+            access=access,
+            status=TableSession.Status.OPEN,
+        )
+    return True
+
+
+def _receipt_json(receipt):
+    payment = receipt.payment
+    return {
+        "id": receipt.pk,
+        "number": receipt.number,
+        "createdAt": receipt.created_at.isoformat(),
+        "isFinal": receipt.is_final,
+        "amount": float(payment.amount),
+        "method": payment.method,
+        "customer": payment.customer,
+        "snapshot": receipt.snapshot,
+    }
+
+
+def _create_payment_receipt(payment):
+    order_ids = {
+        str(allocation.get("orderId", ""))
+        for allocation in payment.allocations
+        if allocation.get("orderId")
+    }
+    orders = list(
+        Order.objects.filter(pk__in=order_ids)
+        .prefetch_related("items")
+        .order_by("created_at")
+    )
+    if not orders:
+        raise ValueError("No se pudo guardar el comprobante porque no se encontraron los pedidos del pago.")
+    order_ids = {str(order.pk) for order in orders}
+    paid_by_order = _paid_by_order(payment.floor_id, payment.table_id)
+    order_amounts = {str(order.pk): _order_amounts(order) for order in orders}
+    is_final = all(
+        order_amounts[order_id]["total"] <= paid_by_order.get(order_id, Decimal("0.00"))
+        for order_id in order_ids
+    )
+    payment_history = []
+    payments = Payment.objects.filter(floor_id=payment.floor_id, table_id=payment.table_id).order_by("created_at")
+    for past_payment in payments:
+        allocated_amount = sum(
+            (
+                Decimal(str(allocation["amount"]))
+                for allocation in past_payment.allocations
+                if str(allocation.get("orderId", "")) in order_ids
+            ),
+            Decimal("0.00"),
+        )
+        if allocated_amount:
+            payment_history.append({
+                "method": past_payment.method,
+                "customer": past_payment.customer,
+                "amount": str(allocated_amount.quantize(Decimal("0.01"))),
+                "details": past_payment.details,
+                "createdAt": past_payment.created_at.isoformat(),
+            })
+    order_snapshots = []
+    for order in orders:
+        amounts = order_amounts[str(order.pk)]
+        order_snapshots.append({
+            "id": str(order.pk),
+            "customer": order.customer,
+            "tableName": order.table_name,
+            "seatIndex": order.seat_index,
+            "createdAt": order.created_at.isoformat(),
+            "subtotal": str(amounts["subtotal"]),
+            "taxRate": str(amounts["taxRate"]),
+            "taxAmount": str(amounts["taxAmount"]),
+            "serviceChargeRate": str(amounts["serviceChargeRate"]),
+            "serviceChargeAmount": str(amounts["serviceChargeAmount"]),
+            "total": str(amounts["total"]),
+            "items": [
+                {
+                    "name": item.name,
+                    "quantity": item.quantity,
+                    "unitPrice": str(item.unit_price),
+                    "lineTotal": str(item.unit_price * item.quantity),
+                }
+                for item in order.items.all()
+                if item.approval_status != OrderItem.ApprovalStatus.REJECTED
+            ],
+        })
+    total = sum((amount["total"] for amount in order_amounts.values()), Decimal("0.00"))
+    paid = sum((paid_by_order.get(order_id, Decimal("0.00")) for order_id in order_ids), Decimal("0.00"))
+    profile = BusinessProfile.get_current()
+    snapshot = {
+        "documentTitle": "Comprobante de venta" if is_final else "Comprobante de abono",
+        "fiscalNotice": "Comprobante interno no fiscal; no sustituye la factura electrónica de Hacienda.",
+        "business": {
+            "name": profile.name,
+            "cedulaJuridica": profile.cedula_juridica,
+            "address": profile.address,
+            "phone": profile.phone,
+            "email": profile.email,
+            "logoUrl": profile.logo.url if profile.logo else "",
+        },
+        "tableName": orders[0].table_name,
+        "orders": order_snapshots,
+        "payments": payment_history,
+        "summary": {
+            "subtotal": str(sum((amount["subtotal"] for amount in order_amounts.values()), Decimal("0.00"))),
+            "taxAmount": str(sum((amount["taxAmount"] for amount in order_amounts.values()), Decimal("0.00"))),
+            "serviceChargeAmount": str(sum((amount["serviceChargeAmount"] for amount in order_amounts.values()), Decimal("0.00"))),
+            "total": str(total),
+            "paid": str(paid),
+            "balanceDue": str(max(Decimal("0.00"), total - paid)),
+        },
+        "paperWidth": profile.receipt_paper_width,
+        "footer": profile.receipt_footer,
+    }
+    receipt = PaymentReceipt.objects.create(payment=payment, snapshot=snapshot, is_final=is_final)
+    return _receipt_json(receipt)
+
+
+def _resolve_orderable(floor_id, table_id):
+    configuration = FloorPlanConfiguration.get_current()
+    floor = next((item for item in configuration.floors if item["id"] == floor_id), None)
+    if not floor:
+        raise ValueError("El piso o la mesa seleccionados ya no existen.")
+    table = next((item for item in floor["tables"] if item["id"] == table_id), None)
+    if table:
+        return floor, {
+            "name": table["name"],
+            "seats": table["seats"],
+            "isBarChair": False,
+            "qrEnabled": True,
+        }
+    bar = floor.get("bar")
+    if bar:
+        chairs = bar.get("chairs", [])
+        chair_index = next((index for index, chair in enumerate(chairs) if chair["id"] == table_id), None)
+        if chair_index is not None:
+            chair = chairs[chair_index]
+            return floor, {
+                "name": f'{bar["name"]} · Silla {chair_index + 1}',
+                "seats": 0,
+                "isBarChair": True,
+                "qrEnabled": chair["qrEnabled"],
+            }
+    raise ValueError("El piso o la mesa seleccionados ya no existen.")
+
+
+def _create_order(
+    payload,
+    session=None,
+    order_type=Order.Type.TABLE,
+    approved=True,
+    approved_by=None,
+    attach_session=True,
+):
+    floor_id = payload.get("floorId")
+    floor_name = payload.get("floorName")
+    table_name = payload.get("tableName")
+    customer = payload.get("customer")
+    table_id = payload.get("tableId")
+    seat_index = payload.get("seatIndex")
+    lines = payload.get("items")
+    if order_type == Order.Type.COUNTER:
+        floor_id, floor_name, table_id, table_name, seat_index = "mostrador", "Mostrador", 0, "Mostrador", None
+    else:
+        if not isinstance(floor_id, str) or not floor_id.strip() or len(floor_id) > 64:
+            raise ValueError("El piso seleccionado no es válido.")
+        if not isinstance(floor_name, str) or not floor_name.strip() or len(floor_name) > 100:
+            raise ValueError("El nombre del piso no es válido.")
+        if type(table_id) is not int or table_id < 1:
+            raise ValueError("Selecciona una mesa válida.")
+        if seat_index is not None and (type(seat_index) is not int or not 0 <= seat_index <= 9):
+            raise ValueError("Selecciona una silla válida.")
+    if not isinstance(customer, str) or not customer.strip() or len(customer.strip()) > 80:
+        raise ValueError("Escribe el nombre del comensal.")
+    if not isinstance(lines, list) or not 1 <= len(lines) <= 30:
+        raise ValueError("Agrega entre 1 y 30 productos al pedido.")
+    quantities = {}
+    for line in lines:
+        if not isinstance(line, dict) or set(line) != {"productId", "quantity"}:
+            raise ValueError("Uno de los productos del pedido no es válido.")
+        try:
+            product_id = int(line["productId"])
+        except (TypeError, ValueError):
+            raise ValueError("Uno de los productos del pedido no es válido.") from None
+        quantity = line["quantity"]
+        if type(quantity) is not int or not 1 <= quantity <= 30:
+            raise ValueError("Cada producto debe tener una cantidad entre 1 y 30.")
+        quantities[product_id] = quantities.get(product_id, 0) + quantity
+    if any(quantity > 30 for quantity in quantities.values()):
+        raise ValueError("Cada producto debe tener una cantidad máxima de 30.")
+    if order_type != Order.Type.COUNTER:
+        floor, table = _resolve_orderable(floor_id, table_id)
+        floor_id, floor_name, table_name = floor["id"], floor["name"], table["name"]
+        if seat_index is not None and seat_index >= table["seats"]:
+            raise ValueError("La silla seleccionada no existe en esta mesa.")
+        if session is None and attach_session:
+            session = TableSession.objects.filter(
+                access__floor_id=floor_id,
+                access__table_id=table_id,
+                access__seat_index=seat_index,
+                status=TableSession.Status.OPEN,
+            ).first()
+            if session is None and seat_index is not None:
+                session = TableSession.objects.filter(
+                    access__floor_id=floor_id,
+                    access__table_id=table_id,
+                    access__seat_index__isnull=True,
+                    status=TableSession.Status.OPEN,
+                ).first()
+    profile = BusinessProfile.get_current()
+    products = {
+        product.pk: product
+        for product in MenuProduct.objects.select_related("discount_schedule").filter(
+            pk__in=quantities,
+            available=True,
+        )
+    }
+    if len(products) != len(quantities):
+        raise ValueError("Un producto ya no está disponible. Actualiza el menú e inténtalo de nuevo.")
+    with transaction.atomic():
+        order = Order.objects.create(
+            floor_id=floor_id.strip(),
+            floor_name=floor_name,
+            table_id=table_id,
+            table_name=table_name,
+            order_type=order_type,
+            seat_index=seat_index,
+            customer=customer.strip(),
+            tax_rate=profile.tax_rate if profile.tax_enabled else Decimal("0.00"),
+            service_charge_rate=(
+                profile.service_charge_rate if profile.service_charge_enabled else Decimal("0.00")
+            ),
+            session=session,
+            is_approved=approved,
+            approved_at=timezone.now() if approved else None,
+            approved_by=approved_by if approved else None,
+        )
+        ordered_at = timezone.now()
+        items = []
+        for product_id, product in products.items():
+            try:
+                discount = product.discount_schedule
+            except ProductDiscount.DoesNotExist:
+                discount = None
+            unit_price, discount_amount = effective_price(product, discount, ordered_at)
+            items.append(OrderItem(
+                order=order,
+                product=product,
+                name=product.name,
+                quantity=quantities[product_id],
+                unit_price=unit_price,
+                original_unit_price=product.price,
+                discount_amount=discount_amount,
+                fulfillment=product.fulfillment,
+                approval_status=(
+                    OrderItem.ApprovalStatus.APPROVED
+                    if approved
+                    else OrderItem.ApprovalStatus.PENDING
+                ),
+                status=(
+                    OrderItem.Status.PENDING
+                    if product.fulfillment == MenuProduct.Fulfillment.KITCHEN
+                    else OrderItem.Status.WAITING_WAITER
+                ),
+            ))
+        OrderItem.objects.bulk_create(items)
+    order = Order.objects.prefetch_related("items").get(pk=order.pk)
+    return _serialize_order(order, {})
+
+
+def _validate_payment_details(method, details, amount, require_cash_received=False):
+    if not isinstance(details, dict):
+        raise ValueError("Los datos del pago no son válidos.")
+    if method == Payment.Method.CASH:
+        if require_cash_received and "amountReceived" not in details:
+            raise ValueError("Indica el efectivo recibido para calcular el cambio.")
+        received_value = details.get("amountReceived", str(amount))
+        try:
+            received = Decimal(str(received_value))
+        except (InvalidOperation, TypeError):
+            raise ValueError("El efectivo recibido no es válido.") from None
+        if not received.is_finite() or received < amount:
+            raise ValueError("El efectivo recibido debe cubrir el monto del pago.")
+        return {
+            "amountReceived": str(received.quantize(Decimal("0.01"))),
+            "change": str((received - amount).quantize(Decimal("0.01"))),
+        }
+    if method == Payment.Method.SINPE:
+        reference = details.get("reference")
+        phone = details.get("payerPhone")
+        if not isinstance(reference, str) or not reference.strip() or len(reference.strip()) > 80:
+            raise ValueError("Escribe la referencia del comprobante SINPE.")
+        if not isinstance(phone, str) or not 8 <= len(phone.strip()) <= 24:
+            raise ValueError("Escribe el teléfono de quien envió el SINPE.")
+        return {"reference": reference.strip(), "payerPhone": phone.strip()}
+    if method == Payment.Method.CARD:
+        reference = details.get("reference")
+        brand = details.get("brand")
+        last_four = details.get("lastFour", "")
+        if not isinstance(reference, str) or not reference.strip() or len(reference.strip()) > 80:
+            raise ValueError("Escribe la referencia o autorización del datáfono.")
+        if not isinstance(brand, str) or brand not in {"visa", "mastercard", "amex", "other"}:
+            raise ValueError("Selecciona la marca de la tarjeta.")
+        if not isinstance(last_four, str) or (last_four and (len(last_four) != 4 or not last_four.isdigit())):
+            raise ValueError("Los últimos cuatro dígitos deben ser números.")
+        return {"reference": reference.strip(), "brand": brand, "lastFour": last_four}
+    if method == Payment.Method.OTHER and not require_cash_received:
+        return {}
+    raise ValueError("Selecciona un método de pago válido.")
+
+
+def _payment_request_body(request):
+    if request.content_type and request.content_type.startswith("multipart/form-data"):
+        return request.POST.dict(), request.FILES.get("proof")
+    return _json_body(request), None
+
+
+def _save_payment_proof(upload, request_id, table_id):
+    if upload is None:
+        raise ValueError("Adjunta la captura del pago SINPE.")
+    if upload.size > MAX_PAYMENT_PROOF_BYTES:
+        raise ValueError("La captura debe pesar 5 MB o menos.")
+    try:
+        with Image.open(upload) as image:
+            image_format = image.format
+            if image_format not in PAYMENT_PROOF_FORMATS:
+                raise ValueError("La captura debe ser una imagen PNG, JPEG o WEBP.")
+            if image.width > 6000 or image.height > 6000 or image.width * image.height > 30_000_000:
+                raise ValueError("La captura tiene dimensiones demasiado grandes.")
+            image.load()
+            normalized = image.convert("RGB")
+            output = BytesIO()
+            normalized.save(output, format=image_format, optimize=True)
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise ValueError("No se pudo leer la captura. Selecciona una imagen válida.") from None
+
+    content = output.getvalue()
+    if not content or len(content) > MAX_PAYMENT_PROOF_BYTES:
+        raise ValueError("La captura procesada supera el límite permitido.")
+    root = Path(settings.PRIVATE_UPLOAD_ROOT)
+    folder = Path(timezone.localdate().strftime("%Y/%m/%d")) / f"table-{table_id}"
+    extension = PAYMENT_PROOF_FORMATS[image_format]
+    relative_path = folder / f"SINPE-{request_id.hex.upper()}.{extension}"
+    destination = root / relative_path
+    temporary = destination.with_name(destination.name + ".tmp")
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_bytes(content)
+        temporary.replace(destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise ValueError("No se pudo guardar la captura en esta computadora.") from None
+    return relative_path.as_posix()
+
+
+def _serialize_payment_request(payment_request):
+    access = payment_request.session.access
+    return {
+        "id": str(payment_request.pk),
+        "folio": payment_request.folio,
+        "floorId": access.floor_id,
+        "tableId": access.table_id,
+        "seatIndex": access.seat_index,
+        "floorName": payment_request.floor_name,
+        "tableName": payment_request.table_name,
+        "scope": payment_request.scope,
+        "customer": payment_request.customer,
+        "method": payment_request.method,
+        "amount": float(payment_request.amount),
+        "allocations": payment_request.allocations,
+        "details": payment_request.details,
+        "status": payment_request.status,
+        "proofAvailable": bool(payment_request.proof_path),
+        "createdAt": payment_request.created_at.isoformat(),
+        "reviewedAt": payment_request.reviewed_at.isoformat() if payment_request.reviewed_at else None,
+        "rejectionReason": payment_request.rejection_reason,
+    }
+
+
+def _private_proof_file(payment_request):
+    root = Path(settings.PRIVATE_UPLOAD_ROOT).resolve()
+    proof_path = (root / payment_request.proof_path).resolve()
+    try:
+        proof_path.relative_to(root)
+    except ValueError:
+        return None
+    return proof_path if proof_path.is_file() else None
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def orders(request):
+    if request.method == "GET":
+        can_view_orders = _allowed(request, "view_orders")
+        can_view_kitchen = _allowed(request, "view_kitchen")
+        if not can_view_orders and not can_view_kitchen:
+            status = 401 if not request.user.is_authenticated else 403
+            return JsonResponse({"error": "No tienes permiso para ver los pedidos."}, status=status)
+        kitchen_only = can_view_kitchen and not can_view_orders
+        found = list(
+            _active_table_order_queryset(Order.objects.filter(is_voided=False))
+            .order_by()
+            .values_list("floor_id", "table_id")
+            .distinct()
+        )
+        result = []
+        for floor_id, table_id in found:
+            result.extend(_orders_for_table(
+                floor_id,
+                table_id,
+                kitchen_only=kitchen_only,
+                active_orders_only=True,
+                include_item_qr=can_view_kitchen,
+            ))
+        response = {"orders": sorted(result, key=lambda order: order["createdAt"], reverse=True)}
+        if can_view_orders:
+            response["floorOrderCounts"] = _active_floor_order_counts()
+        return JsonResponse(response)
+    if not _allowed(request, "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para crear pedidos desde el dashboard."}, status=status)
+    try:
+        created = _create_order(_json_body(request), approved_by=request.user)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({"order": created}, status=201)
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def resolve_waiter_qr(request):
+    if not _allowed(request, "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para registrar pedidos."}, status=status)
+    try:
+        payload = _json_body(request)
+        access, floor, location = _table_access_from_token(payload.get("qrToken"))
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    table_name = (
+        f'{location["name"]} · Silla {access.seat_index + 1}'
+        if access.seat_index is not None
+        else location["name"]
+    )
+    return JsonResponse({
+        "target": {
+            "floorId": floor["id"],
+            "floorName": floor["name"],
+            "tableId": access.table_id,
+            "tableName": table_name,
+            "seatIndex": access.seat_index,
+        },
+    })
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def waiter_guest_order(request):
+    if not _allowed(request, "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para registrar pedidos."}, status=status)
+    try:
+        payload = _json_body(request)
+        password = payload.get("password")
+        if not isinstance(password, str) or not password:
+            raise ValueError("Confirma tu contraseña para registrar el pedido.")
+        if not request.user.check_password(password):
+            return JsonResponse({"error": "La contraseña no es correcta."}, status=403)
+        access, floor, location = _table_access_from_token(payload.get("qrToken"))
+        table_name = (
+            f'{location["name"]} · Silla {access.seat_index + 1}'
+            if access.seat_index is not None
+            else location["name"]
+        )
+        order_payload = {
+            "floorId": floor["id"],
+            "floorName": floor["name"],
+            "tableId": access.table_id,
+            "tableName": table_name,
+            "seatIndex": access.seat_index,
+            "customer": payload.get("customer"),
+            "items": payload.get("items"),
+        }
+        created = _create_order(
+            order_payload,
+            approved_by=request.user,
+            attach_session=False,
+        )
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({"order": created}, status=201)
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def order_action(request, order_id):
+    if not _allowed(request, "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para administrar pedidos."}, status=status)
+    try:
+        payload = _json_body(request)
+        action = payload.get("action")
+        if action not in {"approve", "void", "approve_item", "reject_item"}:
+            raise ValueError("Selecciona una acción válida para el pedido.")
+        item_id = None
+        if action in {"approve_item", "reject_item"}:
+            raw_item_id = payload.get("itemId")
+            if type(raw_item_id) is int and raw_item_id > 0:
+                item_id = raw_item_id
+            elif isinstance(raw_item_id, str) and raw_item_id.isdecimal():
+                item_id = int(raw_item_id)
+            else:
+                raise ValueError("Selecciona un producto válido.")
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str) or len(reason.strip()) > 240:
+            raise ValueError("El motivo no puede superar 240 caracteres.")
+        if action in {"void", "reject_item"} and not reason.strip():
+            raise ValueError("Escribe el motivo del rechazo.")
+        with transaction.atomic():
+            order = Order.objects.select_for_update().prefetch_related("items").get(pk=order_id)
+            if order.is_voided:
+                return JsonResponse({"error": "Este pedido ya fue anulado."}, status=409)
+            if action in {"approve_item", "reject_item"}:
+                item = OrderItem.objects.select_for_update().get(pk=item_id, order=order)
+                if item.approval_status != OrderItem.ApprovalStatus.PENDING:
+                    return JsonResponse({"error": "Este producto ya fue revisado."}, status=409)
+                if action == "reject_item":
+                    if _paid_by_order(order.floor_id, order.table_id).get(str(order.pk), Decimal("0.00")) > 0:
+                        return JsonResponse({
+                            "error": "Este pedido tiene pagos registrados y requiere un ajuste financiero trazable.",
+                        }, status=409)
+                    if _has_pending_payment_request(order):
+                        return JsonResponse({
+                            "error": "Este pedido tiene una solicitud de pago pendiente. Revísala antes de rechazar el producto.",
+                        }, status=409)
+                before_data = _order_audit_snapshot(order)
+                item.approval_status = (
+                    OrderItem.ApprovalStatus.APPROVED
+                    if action == "approve_item"
+                    else OrderItem.ApprovalStatus.REJECTED
+                )
+                item.approval_reason = reason.strip() if action == "reject_item" else ""
+                item.reviewed_at = timezone.now()
+                item.reviewed_by = request.user
+                item.save(update_fields=[
+                    "approval_status",
+                    "approval_reason",
+                    "reviewed_at",
+                    "reviewed_by",
+                ])
+                order.is_approved = not OrderItem.objects.filter(
+                    order=order,
+                    approval_status=OrderItem.ApprovalStatus.PENDING,
+                ).exists()
+                order.approved_at = timezone.now() if order.is_approved else None
+                order.approved_by = request.user if order.is_approved else None
+                order.save(update_fields=["is_approved", "approved_at", "approved_by"])
+                order._prefetched_objects_cache.pop("items", None)
+                after_data = _order_audit_snapshot(order)
+                audit_reason = (
+                    reason.strip()
+                    if action == "reject_item"
+                    else f"Producto aprobado y enviado: {item.name}"
+                )
+                record_financial_audit(
+                    request,
+                    FinancialAuditEvent.EntityType.ORDER,
+                    order.pk,
+                    FinancialAuditEvent.Action.UPDATED,
+                    audit_reason,
+                    before_data,
+                    after_data,
+                )
+                response = {
+                    "orderId": str(order.pk),
+                    "itemId": str(item.pk),
+                    "approvalStatus": item.approval_status,
+                    "orderApproved": order.is_approved,
+                }
+            elif action == "approve":
+                pending_items = list(
+                    OrderItem.objects.select_for_update().filter(
+                        order=order,
+                        approval_status=OrderItem.ApprovalStatus.PENDING,
+                    )
+                )
+                if not pending_items:
+                    return JsonResponse({"error": "Este pedido ya fue aprobado."}, status=409)
+                reviewed_at = timezone.now()
+                for item in pending_items:
+                    item.approval_status = OrderItem.ApprovalStatus.APPROVED
+                    item.reviewed_at = reviewed_at
+                    item.reviewed_by = request.user
+                    item.save(update_fields=["approval_status", "reviewed_at", "reviewed_by"])
+                order.is_approved = True
+                order.approved_at = reviewed_at
+                order.approved_by = request.user
+                order.save(update_fields=["is_approved", "approved_at", "approved_by"])
+                response = {"approved": True, "orderId": str(order.pk)}
+            else:
+                if _paid_by_order(order.floor_id, order.table_id).get(str(order.pk), Decimal("0.00")) > 0:
+                    return JsonResponse({
+                        "error": "Este pedido tiene pagos registrados y requiere un ajuste financiero trazable.",
+                    }, status=409)
+                if _has_pending_payment_request(order):
+                    return JsonResponse({
+                        "error": "Este pedido tiene una solicitud de pago pendiente. Revísala antes de anularlo.",
+                    }, status=409)
+                before_data = _order_audit_snapshot(order)
+                order.is_voided = True
+                order.voided_at = timezone.now()
+                order.voided_by = request.user
+                order.void_reason = reason.strip()
+                order.save(update_fields=["is_voided", "voided_at", "voided_by", "void_reason"])
+                record_financial_audit(
+                    request,
+                    FinancialAuditEvent.EntityType.ORDER,
+                    order.pk,
+                    FinancialAuditEvent.Action.VOIDED,
+                    reason.strip(),
+                    before_data,
+                    {**before_data, "isVoided": True, "voidReason": reason.strip()},
+                )
+                response = {"voided": True, "orderId": str(order.pk)}
+    except Order.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el pedido."}, status=404)
+    except OrderItem.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el producto de este pedido."}, status=404)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse(response)
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def scan_order_item_qr(request):
+    if not _allowed(request, "manage_kitchen", "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para actualizar la comanda."}, status=status)
+    try:
+        payload = _json_body(request)
+        token = payload.get("token")
+        if not isinstance(token, str) or not token:
+            raise ValueError("No se encontró un código QR válido.")
+        action = signing.loads(token, salt="orders.item-action-qr", max_age=ITEM_ACTION_QR_MAX_AGE)
+        if not isinstance(action, dict):
+            raise ValueError("El código QR no contiene una acción válida.")
+        item_id = action.get("itemId")
+        target_status = action.get("status")
+        if target_status not in {OrderItem.Status.COOKING, OrderItem.Status.READY}:
+            raise ValueError("El código QR no contiene una acción válida.")
+        with transaction.atomic():
+            item = OrderItem.objects.select_for_update().select_related("order").get(pk=item_id)
+            if (
+                item.fulfillment != OrderItem.Fulfillment.KITCHEN
+                or item.approval_status != OrderItem.ApprovalStatus.APPROVED
+                or item.order.is_voided
+            ):
+                return JsonResponse({"error": "Este producto no está disponible para la comanda."}, status=409)
+            expected_status = (
+                OrderItem.Status.PENDING
+                if target_status == OrderItem.Status.COOKING
+                else OrderItem.Status.COOKING
+            )
+            if item.status != expected_status:
+                return JsonResponse({"error": "El estado del producto cambió. Actualiza la comanda."}, status=409)
+            item.status = target_status
+            if target_status == OrderItem.Status.READY:
+                item.ready_source = OrderItem.ReadySource.KITCHEN
+                item.ready_by = request.user
+                item.ready_at = timezone.now()
+            else:
+                item.ready_source = ""
+                item.ready_by = None
+                item.ready_at = None
+            item.save(update_fields=["status", "ready_source", "ready_by", "ready_at"])
+    except (ValueError, signing.BadSignature, signing.SignatureExpired) as error:
+        return JsonResponse({"error": str(error) or "El código QR no es válido o ya venció."}, status=400)
+    except OrderItem.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el producto de la comanda."}, status=404)
+    return JsonResponse({"id": str(item.pk), "status": item.status})
+
+
+def _order_audit_snapshot(order):
+    amounts = _order_amounts(order)
+    return {
+        "customer": order.customer,
+        "tableName": order.table_name,
+        "createdAt": order.created_at.isoformat(),
+        "isApproved": order.is_approved,
+        "isVoided": order.is_voided,
+        "subtotal": str(amounts["subtotal"]),
+        "total": str(amounts["total"]),
+        "items": [
+            {
+                "id": item.pk,
+                "name": item.name,
+                "quantity": item.quantity,
+                "unitPrice": str(item.unit_price),
+                "approvalStatus": item.approval_status,
+                "approvalReason": item.approval_reason,
+            }
+            for item in order.items.order_by("pk")
+        ],
+    }
+
+
+def _active_floor_order_counts():
+    relevant_orders = _active_table_order_queryset(
+        Order.objects.filter(order_type=Order.Type.TABLE)
+    ).prefetch_related("items")
+    counts = {}
+    for order in relevant_orders:
+        order_items = [
+            item for item in order.items.all()
+            if item.approval_status != OrderItem.ApprovalStatus.REJECTED
+        ]
+        if not order_items and not order.is_voided:
+            continue
+        key = (order.floor_id, order.table_id, order.seat_index)
+        item = counts.setdefault(key, {
+            "floorId": order.floor_id,
+            "tableId": order.table_id,
+            "seatIndex": order.seat_index,
+            "pending": 0,
+            "voided": 0,
+            "delivered": 0,
+        })
+        if order.is_voided:
+            item["voided"] += 1
+            continue
+        if order_items and all(order_item.status == OrderItem.Status.DELIVERED for order_item in order_items):
+            item["delivered"] += 1
+        else:
+            item["pending"] += 1
+    return list(counts.values())
+
+
+@require_GET
+@csrf_protect
+def order_history(request):
+    if not request.user.is_authenticated or not request.user.is_superuser:
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "Solo la cuenta propietaria puede consultar el historial de correcciones."}, status=status)
+    raw_date = request.GET.get("date", "")
+    try:
+        selected_date = date.fromisoformat(raw_date)
+    except ValueError:
+        return JsonResponse({"error": "Selecciona un día válido para buscar pedidos."}, status=400)
+    search = request.GET.get("search", "").strip()
+    if len(search) > 100:
+        return JsonResponse({"error": "La búsqueda no puede superar 100 caracteres."}, status=400)
+    query = Order.objects.filter(created_at__date=selected_date).prefetch_related("items")
+    if search:
+        from django.db.models import Q
+
+        search_filter = (
+            Q(customer__icontains=search)
+            | Q(table_name__icontains=search)
+            | Q(floor_name__icontains=search)
+            | Q(items__name__icontains=search)
+        )
+        if search.isdecimal():
+            search_filter |= Q(pk=int(search))
+        query = query.filter(search_filter).distinct()
+    result = []
+    for order in query.order_by("-created_at"):
+        result.append(_serialize_order(order, _paid_by_order(order.floor_id, order.table_id)))
+    return JsonResponse({"orders": result})
+
+
+@require_http_methods(["PATCH", "DELETE"])
+@csrf_protect
+def order_history_detail(request, order_id):
+    if not request.user.is_authenticated or not request.user.is_superuser:
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "Solo la cuenta propietaria puede corregir pedidos."}, status=status)
+    try:
+        with transaction.atomic():
+            order = Order.objects.select_for_update().prefetch_related("items").get(pk=order_id)
+            if order.is_voided:
+                return JsonResponse({"error": "Este pedido ya fue anulado."}, status=409)
+            paid_amount = _paid_by_order(order.floor_id, order.table_id).get(str(order.pk), Decimal("0.00"))
+            if paid_amount > 0:
+                return JsonResponse({
+                    "error": "Este pedido tiene pagos registrados y no se puede editar ni anular. Requiere un ajuste financiero trazable.",
+                }, status=409)
+            payload = _json_body(request)
+            reason = payload.get("reason") if payload else None
+            if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 240:
+                return JsonResponse({"error": "Escribe el motivo de la corrección (máximo 240 caracteres)."}, status=400)
+            before_data = _order_audit_snapshot(order)
+            if request.method == "DELETE":
+                if set(payload) != {"reason"}:
+                    return JsonResponse({"error": "La solicitud contiene campos no permitidos."}, status=400)
+                order.is_voided = True
+                order.voided_at = timezone.now()
+                order.voided_by = request.user
+                order.void_reason = reason.strip()
+                order.save(update_fields=["is_voided", "voided_at", "voided_by", "void_reason"])
+                after_data = {**before_data, "isVoided": True}
+                action = FinancialAuditEvent.Action.VOIDED
+            else:
+                if set(payload) - {"reason", "customer", "items"}:
+                    return JsonResponse({"error": "La solicitud contiene campos no permitidos."}, status=400)
+                new_customer = None
+                if "customer" in payload:
+                    new_customer = payload["customer"]
+                    if not isinstance(new_customer, str) or not new_customer.strip() or len(new_customer.strip()) > 80:
+                        return JsonResponse({"error": "Escribe un nombre de cliente válido."}, status=400)
+                    new_customer = new_customer.strip()
+                if "items" in payload:
+                    items = payload["items"]
+                    if not isinstance(items, list) or not items or len(items) > 100:
+                        return JsonResponse({"error": "Conserva al menos un producto y revisa las líneas del pedido."}, status=400)
+                    existing = {str(item.pk): item for item in order.items.all()}
+                    updates = []
+                    seen = set()
+                    for line in items:
+                        if not isinstance(line, dict) or set(line) != {"id", "name", "quantity", "unitPrice"}:
+                            return JsonResponse({"error": "Una línea del pedido no tiene un formato válido."}, status=400)
+                        item_id = str(line["id"])
+                        item = existing.get(item_id)
+                        if item is None or item_id in seen:
+                            return JsonResponse({"error": "Una línea ya no pertenece a este pedido."}, status=400)
+                        seen.add(item_id)
+                        name = line["name"]
+                        quantity = line["quantity"]
+                        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+                            return JsonResponse({"error": "Escribe un nombre de producto válido."}, status=400)
+                        if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 32767:
+                            return JsonResponse({"error": "La cantidad debe estar entre 1 y 32767."}, status=400)
+                        try:
+                            unit_price = Decimal(str(line["unitPrice"]))
+                        except (InvalidOperation, TypeError, ValueError):
+                            return JsonResponse({"error": "El precio unitario no es válido."}, status=400)
+                        if not unit_price.is_finite() or not Decimal("0") <= unit_price <= Decimal("99999999.99"):
+                            return JsonResponse({"error": "El precio unitario está fuera del rango permitido."}, status=400)
+                        item.name = name.strip()
+                        item.quantity = quantity
+                        item.unit_price = unit_price.quantize(Decimal("0.01"))
+                        item.original_unit_price = item.unit_price
+                        item.discount_amount = Decimal("0.00")
+                        updates.append(item)
+                    order.items.exclude(pk__in=[item.pk for item in updates]).delete()
+                    OrderItem.objects.bulk_update(
+                        updates,
+                        ["name", "quantity", "unit_price", "original_unit_price", "discount_amount"],
+                    )
+                    order._prefetched_objects_cache.pop("items", None)
+                if new_customer is not None:
+                    order.customer = new_customer
+                    order.save(update_fields=["customer"])
+                order._prefetched_objects_cache.pop("items", None)
+                after_data = _order_audit_snapshot(order)
+                action = FinancialAuditEvent.Action.UPDATED
+            record_financial_audit(
+                request,
+                FinancialAuditEvent.EntityType.ORDER,
+                order.pk,
+                action,
+                reason.strip(),
+                before_data,
+                after_data,
+            )
+    except Order.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el pedido."}, status=404)
+    if request.method == "DELETE":
+        return JsonResponse({"voided": True, "orderId": str(order.pk)})
+    return JsonResponse({
+        "order": _serialize_order(order, _paid_by_order(order.floor_id, order.table_id)),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def counter_orders(request):
+    if request.method == "GET":
+        if not _allowed(request, "view_payments"):
+            status = 401 if not request.user.is_authenticated else 403
+            return JsonResponse({"error": "No tienes permiso para consultar las ventas de mostrador."}, status=status)
+        today = timezone.localdate()
+        payments_today = list(
+            Payment.objects.filter(
+                floor_id="mostrador",
+                table_id=0,
+                created_at__date=today,
+            )
+        )
+        return JsonResponse({
+            "todayTotal": float(sum((payment.amount for payment in payments_today), Decimal("0.00"))),
+            "todayCount": len(payments_today),
+            "pricing": _pricing_settings(),
+            "recentSales": [
+                {
+                    "id": payment.pk,
+                    "amount": float(payment.amount),
+                    "method": payment.method,
+                    "customer": payment.customer,
+                    "details": payment.details,
+                    "createdAt": payment.created_at.isoformat(),
+                }
+                for payment in Payment.objects.filter(floor_id="mostrador", table_id=0)[:20]
+            ],
+        })
+    if not _allowed(request, "manage_orders") or not _allowed(request, "manage_payments"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "Necesitas permiso para crear pedidos y registrar pagos de mostrador."}, status=status)
+    try:
+        payload = _json_body(request)
+        method = payload.get("method")
+        if not isinstance(method, str) or method not in {Payment.Method.CASH, Payment.Method.SINPE, Payment.Method.CARD}:
+            raise ValueError("Selecciona efectivo, SINPE Móvil o tarjeta.")
+        details = payload.get("details", {})
+        customer = payload.get("customer", "Cliente mostrador")
+        if not isinstance(customer, str) or len(customer.strip()) > 80:
+            raise ValueError("El nombre del cliente no es válido.")
+        payload["customer"] = customer.strip() or "Cliente mostrador"
+        with transaction.atomic():
+            order_data = _create_order(payload, order_type=Order.Type.COUNTER)
+            amount = Decimal(str(order_data["total"])).quantize(Decimal("0.01"))
+            payment_details = _validate_payment_details(method, details, amount, require_cash_received=True)
+            payment = Payment.objects.create(
+                floor_id="mostrador",
+                table_id=0,
+                amount=amount,
+                method=method,
+                customer=payload["customer"],
+                allocations=[{"orderId": order_data["id"], "amount": str(amount)}],
+                details=payment_details,
+            )
+            receipt = _create_payment_receipt(payment)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({
+        "order": order_data,
+        "payment": {
+            "id": payment.pk,
+            "amount": float(payment.amount),
+            "method": payment.method,
+            "details": payment.details,
+            "createdAt": payment.created_at.isoformat(),
+        },
+        "receipt": receipt,
+    }, status=201)
+
+
+def _table_access_from_token(token):
+    if not isinstance(token, str) or not 32 <= len(token) <= 64:
+        raise ValueError("El código QR no es válido.")
+    try:
+        access = TableAccess.objects.get(token=token, enabled=True)
+    except TableAccess.DoesNotExist:
+        raise ValueError("El código QR no es válido o fue desactivado.") from None
+    try:
+        floor, location = _resolve_orderable(access.floor_id, access.table_id)
+    except ValueError:
+        raise ValueError("La mesa de este código QR ya no existe.") from None
+    if location["isBarChair"] and not location["qrEnabled"]:
+        raise ValueError("El QR de esta silla del bar está desactivado.")
+    if access.seat_index is not None and (location["isBarChair"] or access.seat_index >= location["seats"]):
+        raise ValueError("La silla de este código QR ya no existe.")
+    return access, floor, location
+
+
+def _serialize_session(session, floor_id, table_id, table_name, seat_index=None, floor_name=None):
+    return {
+        "id": str(session.pk),
+        "floorId": floor_id,
+        "floorName": floor_name or floor_id,
+        "tableId": table_id,
+        "tableName": table_name,
+        "seatIndex": seat_index,
+        "status": session.status,
+        "openedAt": session.opened_at.isoformat(),
+        "closedAt": session.closed_at.isoformat() if session.closed_at else None,
+    }
+
+
+def _serialize_waiter_call(waiter_call):
+    access = waiter_call.session.access
+    return {
+        "id": waiter_call.pk,
+        "floorId": access.floor_id,
+        "floorName": waiter_call.floor_name,
+        "tableId": access.table_id,
+        "tableName": waiter_call.table_name,
+        "seatIndex": waiter_call.seat_index,
+        "sessionId": str(waiter_call.session_id),
+        "callerName": waiter_call.caller_name,
+        "status": waiter_call.status,
+        "createdAt": waiter_call.created_at.isoformat(),
+    }
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def qr_link(request):
+    if not _allowed(request, "manage_floorplan"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para generar códigos QR."}, status=status)
+    try:
+        payload = _json_body(request)
+        floor_id = payload.get("floorId")
+        table_id = payload.get("tableId")
+        seat_index = payload.get("seatIndex")
+        if not isinstance(floor_id, str) or not floor_id.strip() or type(table_id) is not int or table_id < 1:
+            raise ValueError("Selecciona una mesa o silla válida.")
+        floor, location = _resolve_orderable(floor_id, table_id)
+        if seat_index is not None and (
+            type(seat_index) is not int
+            or location["isBarChair"]
+            or not 0 <= seat_index < location["seats"]
+        ):
+            raise ValueError("Selecciona una silla válida de esta mesa.")
+        if location["isBarChair"] and not location["qrEnabled"]:
+            raise ValueError("Activa el QR de esta silla del bar antes de generarlo.")
+        public_base_url = os.getenv("MESA_PUBLIC_URL", "").rstrip("/")
+        lan_address = os.getenv("MESA_LAN_ADDRESS", "")
+        parsed_url = urlsplit(public_base_url)
+        expected_scheme = "https" if os.getenv("MESA_HTTPS") == "true" else "http"
+        if (
+            os.getenv("MESA_LAN_ENABLED") != "true"
+            or not lan_address
+            or parsed_url.scheme != expected_scheme
+            or parsed_url.hostname != lan_address
+            or not parsed_url.port
+        ):
+            raise ValueError(
+                "Mesa no detectó una conexión Wi‑Fi privada. Conecta esta computadora a la red "
+                "del restaurante y reinicia Mesa para activar los códigos QR."
+            )
+        access, _ = TableAccess.objects.get_or_create(
+            floor_id=floor_id,
+            table_id=table_id,
+            seat_index=seat_index,
+            defaults={"token": secrets.token_urlsafe(32)},
+        )
+        query = urlencode({
+            "floorId": floor["id"],
+            "tableId": str(table_id),
+            "qrToken": access.token,
+        })
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({
+        "url": f"{public_base_url}/menu?{query}",
+        "tableName": f'{location["name"]} · Silla {seat_index + 1}' if seat_index is not None else location["name"],
+        "seatIndex": seat_index,
+    })
+
+
+@require_http_methods(["GET"])
+@csrf_protect
+def qr_network_status(request):
+    if not _allowed(request, "view_floorplan"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para consultar la conexión QR."}, status=status)
+    public_base_url = os.getenv("MESA_PUBLIC_URL", "").rstrip("/")
+    lan_address = os.getenv("MESA_LAN_ADDRESS", "")
+    parsed_url = urlsplit(public_base_url)
+    expected_scheme = "https" if os.getenv("MESA_HTTPS") == "true" else "http"
+    enabled = (
+        os.getenv("MESA_LAN_ENABLED") == "true"
+        and bool(lan_address)
+        and parsed_url.scheme == expected_scheme
+        and parsed_url.hostname == lan_address
+        and parsed_url.port is not None
+    )
+    return JsonResponse({
+        "enabled": enabled,
+        "address": public_base_url,
+        "security": "https" if os.getenv("MESA_HTTPS") == "true" else "http",
+        "message": "" if enabled else (
+            "Mesa no detectó una dirección Wi‑Fi privada activa. Conecta esta computadora a la Wi‑Fi "
+            "del restaurante y reinicia Mesa para habilitar los QR."
+        ),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def guest_table_session(request):
+    if request.method == "GET":
+        token = request.GET.get("qrToken", "")
+    else:
+        try:
+            token = _json_body(request).get("qrToken", "")
+        except ValueError as error:
+            return JsonResponse({"error": str(error)}, status=400)
+    try:
+        access, floor, location = _table_access_from_token(token)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=404)
+    latest = access.sessions.order_by("-opened_at", "-pk").first()
+    if request.method == "GET":
+        return JsonResponse({
+            "status": latest.status if latest else "not_started",
+            "session": _serialize_session(
+                latest, floor["id"], access.table_id,
+                f'{location["name"]} · Silla {access.seat_index + 1}' if access.seat_index is not None else location["name"],
+                access.seat_index, floor["name"],
+            ) if latest else None,
+        })
+    if latest and latest.status == TableSession.Status.CLOSED:
+        return JsonResponse({"error": "El personal cerró esta sesión. Solicita que abran una nueva desde el panel."}, status=410)
+    created = False
+    if latest is None:
+        try:
+            latest = TableSession.objects.create(access=access)
+            created = True
+        except IntegrityError:
+            latest = access.sessions.filter(status=TableSession.Status.OPEN).first()
+            if latest is None:
+                raise
+    return JsonResponse({
+        "status": latest.status,
+        "session": _serialize_session(
+            latest, floor["id"], access.table_id,
+            f'{location["name"]} · Silla {access.seat_index + 1}' if access.seat_index is not None else location["name"],
+            access.seat_index, floor["name"],
+        ),
+    }, status=201 if created else 200)
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def create_guest_waiter_call(request):
+    try:
+        payload = _json_body(request)
+        access, floor, location = _table_access_from_token(payload.get("qrToken", ""))
+        caller_name = payload.get("callerName")
+        if not isinstance(caller_name, str) or not caller_name.strip() or len(caller_name.strip()) > 80:
+            raise ValueError("Escribe tu nombre para que el mesero sepa quién necesita ayuda.")
+        requested_seat = payload.get("seatIndex", access.seat_index)
+        if access.seat_index is not None:
+            seat_index = access.seat_index
+        elif requested_seat is None:
+            seat_index = None
+        elif (
+            type(requested_seat) is int
+            and not location["isBarChair"]
+            and 0 <= requested_seat < location["seats"]
+        ):
+            seat_index = requested_seat
+        else:
+            raise ValueError("Selecciona una silla válida para llamar al mesero.")
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+
+    created = False
+    try:
+        with transaction.atomic():
+            session = TableSession.objects.select_for_update().filter(
+                access=access,
+                status=TableSession.Status.OPEN,
+            ).first()
+            if session is None:
+                return JsonResponse({"error": "La sesión de esta mesa está cerrada. Solicita ayuda al personal."}, status=410)
+            waiter_call = WaiterCall.objects.select_for_update().filter(
+                session=session,
+                status=WaiterCall.Status.PENDING,
+            ).first()
+            if waiter_call is None:
+                waiter_call = WaiterCall.objects.create(
+                    session=session,
+                    floor_name=floor["name"],
+                    table_name=location["name"],
+                    seat_index=seat_index,
+                    caller_name=caller_name.strip(),
+                )
+                created = True
+    except IntegrityError:
+        waiter_call = WaiterCall.objects.get(
+            session=session,
+            status=WaiterCall.Status.PENDING,
+        )
+
+    return JsonResponse({
+        "waiterCall": _serialize_waiter_call(waiter_call),
+        "alreadyPending": not created,
+    }, status=201 if created else 200)
+
+
+@require_GET
+@csrf_protect
+def waiter_calls(request):
+    if not _allowed(request, "view_floorplan", "view_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para consultar las llamadas al mesero."}, status=status)
+    floor_id = request.GET.get("floorId", "")
+    if not floor_id or len(floor_id) > 64:
+        return JsonResponse({"error": "Selecciona un piso válido."}, status=400)
+    calls = WaiterCall.objects.filter(
+        session__access__floor_id=floor_id,
+        status=WaiterCall.Status.PENDING,
+    ).select_related("session__access")
+    return JsonResponse({"waiterCalls": [_serialize_waiter_call(call) for call in calls]})
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def attend_waiter_call(request, call_id):
+    if not _allowed(request, "manage_orders", "manage_floorplan", "deliver_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para atender llamadas al mesero."}, status=status)
+    with transaction.atomic():
+        try:
+            waiter_call = WaiterCall.objects.select_for_update().get(pk=call_id)
+        except WaiterCall.DoesNotExist:
+            return JsonResponse({"error": "La llamada al mesero ya no existe."}, status=404)
+        if waiter_call.status != WaiterCall.Status.PENDING:
+            return JsonResponse({"error": "Esta llamada ya fue atendida o expiró."}, status=409)
+        waiter_call.status = WaiterCall.Status.ATTENDED
+        waiter_call.attended_at = timezone.now()
+        waiter_call.attended_by = request.user
+        waiter_call.save(update_fields=["status", "attended_at", "attended_by"])
+    return JsonResponse({"waiterCall": _serialize_waiter_call(waiter_call)})
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def table_sessions(request):
+    if request.method == "GET":
+        if not _allowed(request, "view_floorplan", "view_orders", "view_payments"):
+            status = 401 if not request.user.is_authenticated else 403
+            return JsonResponse({"error": "No tienes permiso para consultar las sesiones."}, status=status)
+        floor_id = request.GET.get("floorId", "")
+        sessions = []
+        for access in TableAccess.objects.filter(floor_id=floor_id, enabled=True).prefetch_related("sessions"):
+            latest = access.sessions.order_by("-opened_at", "-pk").first()
+            if not latest:
+                continue
+            try:
+                floor, location = _resolve_orderable(access.floor_id, access.table_id)
+            except ValueError:
+                continue
+            table_name = f'{location["name"]} · Silla {access.seat_index + 1}' if access.seat_index is not None else location["name"]
+            sessions.append(_serialize_session(latest, access.floor_id, access.table_id, table_name, access.seat_index, floor["name"]))
+        return JsonResponse({"sessions": sessions})
+
+    if not _allowed(request, "manage_floorplan", "manage_orders", "deliver_orders", "manage_payments"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para abrir o cerrar sesiones."}, status=status)
+    try:
+        payload = _json_body(request)
+        floor_id = payload.get("floorId")
+        table_id = payload.get("tableId")
+        seat_index = payload.get("seatIndex")
+        action = payload.get("action")
+        if (
+            not isinstance(floor_id, str)
+            or type(table_id) is not int
+            or table_id < 1
+            or (seat_index is not None and (type(seat_index) is not int or seat_index < 0))
+            or not isinstance(action, str)
+            or action not in {"open", "close"}
+        ):
+            raise ValueError("Selecciona una mesa y una acción válidas.")
+        floor, location = _resolve_orderable(floor_id, table_id)
+        if seat_index is not None and (location["isBarChair"] or seat_index >= location["seats"]):
+            raise ValueError("Selecciona una silla válida de esta mesa.")
+        access, _ = TableAccess.objects.get_or_create(
+            floor_id=floor["id"],
+            table_id=table_id,
+            seat_index=seat_index,
+            defaults={"token": secrets.token_urlsafe(32)},
+        )
+        created = False
+        if action == "close":
+            if seat_index is None:
+                open_sessions = list(
+                    TableSession.objects.filter(
+                        access__floor_id=floor["id"],
+                        access__table_id=table_id,
+                        status=TableSession.Status.OPEN,
+                    )
+                    .select_related("access")
+                    .order_by("access__seat_index", "-opened_at")
+                )
+                if not open_sessions:
+                    raise ValueError("Esta mesa no tiene una sesión abierta.")
+                closed_at = timezone.now()
+                open_session_ids = [item.pk for item in open_sessions]
+                TableSession.objects.filter(pk__in=open_session_ids).update(
+                    status=TableSession.Status.CLOSED,
+                    closed_at=closed_at,
+                    closed_by=request.user,
+                )
+                WaiterCall.objects.filter(
+                    session_id__in=open_session_ids,
+                    status=WaiterCall.Status.PENDING,
+                ).update(status=WaiterCall.Status.EXPIRED)
+                _expire_pending_payment_requests(
+                    open_session_ids,
+                    request.user,
+                    closed_at,
+                    "La sesión se cerró antes de revisar esta solicitud de pago.",
+                )
+                session = next((item for item in open_sessions if item.access_id == access.pk), None)
+                if session is None:
+                    session = access.sessions.order_by("-opened_at", "-pk").first()
+                if session is None:
+                    session = TableSession.objects.create(
+                        access=access,
+                        status=TableSession.Status.CLOSED,
+                        closed_at=closed_at,
+                        closed_by=request.user,
+                    )
+                else:
+                    session.status = TableSession.Status.CLOSED
+                    session.closed_at = closed_at
+                    session.closed_by = request.user
+            else:
+                current = access.sessions.filter(status=TableSession.Status.OPEN).first()
+                if current is None:
+                    raise ValueError("Esta silla no tiene una sesión abierta.")
+                current.status = TableSession.Status.CLOSED
+                current.closed_at = timezone.now()
+                current.closed_by = request.user
+                current.save(update_fields=["status", "closed_at", "closed_by"])
+                current.waiter_calls.filter(status=WaiterCall.Status.PENDING).update(status=WaiterCall.Status.EXPIRED)
+                _expire_pending_payment_requests(
+                    [current.pk],
+                    request.user,
+                    current.closed_at,
+                    "La sesión se cerró antes de revisar esta solicitud de pago.",
+                )
+                session = current
+        elif seat_index is None:
+            session = None
+            for table_access in TableAccess.objects.filter(
+                floor_id=floor["id"],
+                table_id=table_id,
+                enabled=True,
+            ):
+                current = table_access.sessions.filter(status=TableSession.Status.OPEN).first()
+                if current is None:
+                    try:
+                        current = TableSession.objects.create(access=table_access)
+                        created = created or table_access.pk == access.pk
+                    except IntegrityError:
+                        current = table_access.sessions.filter(status=TableSession.Status.OPEN).first()
+                        if current is None:
+                            raise
+                if table_access.pk == access.pk:
+                    session = current
+            if session is None:
+                raise ValueError("No se pudo abrir la sesión de la mesa.")
+        else:
+            current = access.sessions.filter(status=TableSession.Status.OPEN).first()
+            if current:
+                session = current
+            else:
+                try:
+                    session = TableSession.objects.create(access=access)
+                    created = True
+                except IntegrityError:
+                    session = access.sessions.filter(status=TableSession.Status.OPEN).first()
+                    if session is None:
+                        raise
+        if session is None:
+            raise ValueError("No se pudo actualizar la sesión.")
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({
+        "session": _serialize_session(
+            session, floor["id"], table_id,
+            f'{location["name"]} · Silla {seat_index + 1}' if seat_index is not None else location["name"],
+            seat_index, floor["name"],
+        ),
+    }, status=201 if created else 200)
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def guest_orders(request):
+    if request.method == "GET":
+        floor_id = request.GET.get("floorId", "")
+        try:
+            table_id = int(request.GET.get("tableId", ""))
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "La mesa solicitada no es válida."}, status=400)
+        if not floor_id or len(floor_id) > 64 or table_id < 1:
+            return JsonResponse({"error": "La mesa solicitada no es válida."}, status=400)
+        try:
+            access, floor, location = _table_access_from_token(request.GET.get("qrToken", ""))
+        except ValueError as error:
+            return JsonResponse({"error": str(error)}, status=404)
+        if access.floor_id != floor_id or access.table_id != table_id:
+            return JsonResponse({"error": "El código QR no corresponde a esta mesa."}, status=403)
+        session = access.sessions.order_by("-opened_at", "-pk").first()
+        if session is None or session.status != TableSession.Status.OPEN:
+            return JsonResponse({"error": "La sesión de esta mesa está cerrada. Solicita ayuda al personal."}, status=410)
+        open_sessions = TableSession.objects.filter(
+            access__floor_id=floor_id,
+            access__table_id=table_id,
+            status=TableSession.Status.OPEN,
+        )
+        latest_waiter_call = session.waiter_calls.order_by("-created_at", "-pk").first()
+        return JsonResponse({
+            "table": {
+                "floorId": floor["id"],
+                "floorName": floor["name"],
+                "tableId": access.table_id,
+                "tableName": f'{location["name"]} · Silla {access.seat_index + 1}' if access.seat_index is not None else location["name"],
+                "seats": location["seats"],
+                "seatIndex": access.seat_index,
+                "sessionId": str(session.pk),
+            },
+            "members": list(
+                Order.objects.filter(
+                    session__in=open_sessions,
+                    floor_id=floor_id,
+                    table_id=table_id,
+                    is_voided=False,
+                ).order_by("customer").values_list("customer", flat=True).distinct()
+            ),
+            "orders": _orders_for_table(
+                floor_id,
+                table_id,
+                active_sessions_only=True,
+                unpaid_only=True,
+            ),
+            "waiterCall": _serialize_waiter_call(latest_waiter_call) if latest_waiter_call else None,
+        })
+    try:
+        payload = _json_body(request)
+        access, floor, _location = _table_access_from_token(payload.get("qrToken", ""))
+        if access.floor_id != payload.get("floorId") or access.table_id != payload.get("tableId"):
+            return JsonResponse({"error": "El código QR no corresponde a esta mesa."}, status=403)
+        session = access.sessions.filter(status=TableSession.Status.OPEN).first()
+        if session is None:
+            return JsonResponse({"error": "La sesión de esta mesa está cerrada. Solicita ayuda al personal."}, status=410)
+        if access.seat_index is not None:
+            payload["seatIndex"] = access.seat_index
+        created = _create_order(payload, session=session, approved=False)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({"order": created}, status=201)
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def create_guest_payment_request(request):
+    try:
+        payload, proof = _payment_request_body(request)
+        token = payload.get("qrToken", "")
+        access, floor, location = _table_access_from_token(token)
+        customer = payload.get("customer")
+        scope = payload.get("scope")
+        method = payload.get("method")
+        if not isinstance(customer, str) or not customer.strip() or len(customer.strip()) > 80:
+            raise ValueError("Escribe tu nombre para identificar la solicitud.")
+        if scope not in PaymentRequest.Scope.values:
+            raise ValueError("Selecciona si pagarás tu consumo o la cuenta completa.")
+        if method not in {Payment.Method.CASH, Payment.Method.CARD, Payment.Method.SINPE}:
+            raise ValueError("Selecciona efectivo, tarjeta o SINPE Móvil.")
+        if method == Payment.Method.SINPE and proof is None:
+            raise ValueError("Adjunta la captura del pago SINPE.")
+        if method != Payment.Method.SINPE and proof is not None:
+            raise ValueError("Solo se adjuntan capturas para pagos SINPE.")
+
+        payment_request_id = uuid.uuid4()
+        with transaction.atomic():
+            open_sessions = list(
+                TableSession.objects.select_for_update()
+                .filter(
+                    access__floor_id=access.floor_id,
+                    access__table_id=access.table_id,
+                    status=TableSession.Status.OPEN,
+                )
+                .select_related("access")
+            )
+            locked_session = next((item for item in open_sessions if item.access_id == access.pk), None)
+            if locked_session is None:
+                return JsonResponse({"error": "La sesión de esta mesa está cerrada."}, status=410)
+            orders_for_session = list(
+                Order.objects.select_for_update().filter(
+                    session__in=open_sessions,
+                    floor_id=access.floor_id,
+                    table_id=access.table_id,
+                    is_voided=False,
+                ).prefetch_related("items").order_by("created_at")
+            )
+            paid = _paid_by_order(access.floor_id, access.table_id)
+            allocations = []
+            order_ids = set()
+            for order in orders_for_session:
+                if scope == PaymentRequest.Scope.CUSTOMER and order.customer.casefold() != customer.strip().casefold():
+                    continue
+                total = _order_amounts(order)["total"]
+                due = max(Decimal("0.00"), total - paid.get(str(order.pk), Decimal("0.00")))
+                if due > 0:
+                    allocations.append({"orderId": str(order.pk), "amount": str(due)})
+                    order_ids.add(str(order.pk))
+            if not allocations:
+                raise ValueError(
+                    "No hay saldo pendiente para tu consumo." if scope == PaymentRequest.Scope.CUSTOMER
+                    else "La cuenta de esta mesa ya está pagada."
+                )
+            amount = sum((Decimal(item["amount"]) for item in allocations), Decimal("0.00"))
+            if amount > Decimal("99999999.99"):
+                raise ValueError("El saldo de la cuenta supera el límite permitido para un cobro.")
+            details = {}
+            if method == Payment.Method.SINPE:
+                details = _validate_payment_details(method, {
+                    "reference": payload.get("reference"),
+                    "payerPhone": payload.get("payerPhone"),
+                }, amount)
+            for pending in PaymentRequest.objects.filter(
+                session__in=open_sessions,
+                status=PaymentRequest.Status.PENDING,
+            ).only("allocations"):
+                if order_ids.intersection(str(item.get("orderId")) for item in pending.allocations):
+                    return JsonResponse({
+                        "error": "Ya hay una solicitud pendiente para parte de esta cuenta. Espera a que el personal la revise.",
+                    }, status=409)
+            payment_request = PaymentRequest.objects.create(
+                id=payment_request_id,
+                session=locked_session,
+                floor_name=floor["name"],
+                table_name=location["name"],
+                scope=scope,
+                customer=customer.strip(),
+                method=method,
+                amount=amount,
+                allocations=allocations,
+                details=details,
+            )
+            if proof is not None:
+                payment_request.proof_path = _save_payment_proof(proof, payment_request_id, access.table_id)
+                payment_request.save(update_fields=["proof_path"])
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({"paymentRequest": _serialize_payment_request(payment_request)}, status=201)
+
+
+@require_http_methods(["GET"])
+@csrf_protect
+def guest_payment_request_status(request, request_id):
+    try:
+        access, _floor, _location = _table_access_from_token(request.GET.get("qrToken", ""))
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=404)
+    try:
+        payment_request = PaymentRequest.objects.get(pk=request_id, session__access=access)
+    except PaymentRequest.DoesNotExist:
+        return JsonResponse({"error": "No se encontró la solicitud de pago."}, status=404)
+    return JsonResponse({
+        "id": str(payment_request.pk),
+        "folio": payment_request.folio,
+        "status": payment_request.status,
+        "method": payment_request.method,
+        "amount": float(payment_request.amount),
+        "rejectionReason": payment_request.rejection_reason,
+        "reviewedAt": payment_request.reviewed_at.isoformat() if payment_request.reviewed_at else None,
+    })
+
+
+@require_http_methods(["GET"])
+@csrf_protect
+def payment_requests(request):
+    if not _allowed(request, "view_payments", "view_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para consultar solicitudes de pago."}, status=status)
+    requests = PaymentRequest.objects.select_related("session__access")
+    floor_id = request.GET.get("floorId", "")
+    if floor_id:
+        if len(floor_id) > 64:
+            return JsonResponse({"error": "Selecciona un piso válido."}, status=400)
+        requests = requests.filter(session__access__floor_id=floor_id)
+    requests = requests[:100]
+    return JsonResponse({"paymentRequests": [_serialize_payment_request(item) for item in requests]})
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def review_payment_request(request, request_id):
+    if not _allowed(request, "manage_payments", "manage_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para revisar solicitudes de pago."}, status=status)
+    receipt = None
+    session_reset = False
+    try:
+        payload = _json_body(request)
+        action = payload.get("action")
+        if action not in {"approve", "reject"}:
+            raise ValueError("Selecciona confirmar o rechazar la solicitud.")
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str) or len(reason.strip()) > 240:
+            raise ValueError("La explicación no puede superar 240 caracteres.")
+        with transaction.atomic():
+            payment_request = PaymentRequest.objects.select_for_update().select_related(
+                "session__access",
+            ).get(pk=request_id)
+            if payment_request.status != PaymentRequest.Status.PENDING:
+                return JsonResponse({"error": "Esta solicitud ya fue revisada."}, status=409)
+            locked_session = TableSession.objects.select_for_update().get(pk=payment_request.session_id)
+            access = payment_request.session.access
+            open_sessions = list(
+                TableSession.objects.select_for_update()
+                .filter(
+                    access__floor_id=access.floor_id,
+                    access__table_id=access.table_id,
+                    status=TableSession.Status.OPEN,
+                )
+                .select_related("access")
+            )
+            if locked_session.status != TableSession.Status.OPEN:
+                return JsonResponse({"error": "La sesión de la mesa ya fue cerrada."}, status=409)
+            if action == "reject":
+                payment_request.status = PaymentRequest.Status.REJECTED
+                payment_request.rejection_reason = reason.strip() or "Consulta al personal para más información."
+                payment_request.reviewed_by = request.user
+                payment_request.reviewed_at = timezone.now()
+                payment_request.save(update_fields=["status", "rejection_reason", "reviewed_by", "reviewed_at"])
+            else:
+                if payment_request.method == Payment.Method.SINPE and _private_proof_file(payment_request) is None:
+                    raise ValueError("No se encontró la captura SINPE. Solicita que el cliente la envíe de nuevo.")
+                details = payment_request.details if payment_request.method == Payment.Method.SINPE else payload.get("details", {})
+                payment_details = _validate_payment_details(payment_request.method, details, payment_request.amount)
+                allocation_ids = [str(item.get("orderId", "")) for item in payment_request.allocations]
+                table_orders = {
+                    str(order.pk): order
+                    for order in Order.objects.select_for_update().filter(
+                        pk__in=allocation_ids,
+                        session__in=open_sessions,
+                        floor_id=access.floor_id,
+                        table_id=access.table_id,
+                        is_voided=False,
+                    ).prefetch_related("items")
+                }
+                if len(table_orders) != len(allocation_ids):
+                    return JsonResponse({"error": "La cuenta cambió. Actualiza la mesa antes de confirmar."}, status=409)
+                paid = _paid_by_order(access.floor_id, access.table_id)
+                allocated_total = Decimal("0.00")
+                for allocation in payment_request.allocations:
+                    order_id = str(allocation["orderId"])
+                    amount = Decimal(str(allocation["amount"]))
+                    order = table_orders[order_id]
+                    total = _order_amounts(order)["total"]
+                    due = max(Decimal("0.00"), total - paid.get(order_id, Decimal("0.00")))
+                    if not amount.is_finite() or amount <= 0 or amount > due:
+                        return JsonResponse({
+                            "error": "El saldo cambió desde que se solicitó el pago. Actualiza la mesa y crea una nueva solicitud.",
+                        }, status=409)
+                    allocated_total += amount
+                if allocated_total != payment_request.amount:
+                    return JsonResponse({"error": "El total de la solicitud ya no coincide con la cuenta."}, status=409)
+                payment = Payment.objects.create(
+                    floor_id=access.floor_id,
+                    table_id=access.table_id,
+                    amount=payment_request.amount,
+                    method=payment_request.method,
+                    customer=payment_request.customer,
+                    allocations=payment_request.allocations,
+                    details=payment_details,
+                )
+                receipt = _create_payment_receipt(payment)
+                payment_request.status = PaymentRequest.Status.APPROVED
+                payment_request.payment = payment
+                payment_request.reviewed_by = request.user
+                payment_request.reviewed_at = timezone.now()
+                payment_request.save(update_fields=["status", "payment", "reviewed_by", "reviewed_at"])
+                session_reset = _rollover_table_session_if_settled(
+                    access.floor_id,
+                    access.table_id,
+                    request.user,
+                )
+    except PaymentRequest.DoesNotExist:
+        return JsonResponse({"error": "No se encontró la solicitud de pago."}, status=404)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({
+        "paymentRequest": _serialize_payment_request(payment_request),
+        "receipt": receipt,
+        "sessionReset": session_reset,
+    })
+
+
+@require_http_methods(["GET"])
+@csrf_protect
+def payment_request_proof(request, request_id):
+    if not _allowed(request, "view_payments", "view_orders"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para ver comprobantes de pago."}, status=status)
+    try:
+        payment_request = PaymentRequest.objects.get(pk=request_id)
+    except PaymentRequest.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el comprobante."}, status=404)
+    if not payment_request.proof_path:
+        return JsonResponse({"error": "Esta solicitud no tiene una captura adjunta."}, status=404)
+    proof_path = _private_proof_file(payment_request)
+    if proof_path is None:
+        return JsonResponse({"error": "No se encontró el archivo del comprobante."}, status=404)
+    content_type = mimetypes.guess_type(proof_path.name)[0] or "application/octet-stream"
+    response = FileResponse(proof_path.open("rb"), content_type=content_type)
+    response["Content-Disposition"] = f'inline; filename="{payment_request.folio}.{proof_path.suffix.lstrip(".")}"'
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@require_http_methods(["PATCH"])
+@csrf_protect
+def update_order_item(request, item_id):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Inicia sesión para actualizar los pedidos."}, status=401)
+    try:
+        payload = _json_body(request)
+        status = payload.get("status")
+        item = OrderItem.objects.select_related("order").get(pk=item_id)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    except OrderItem.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el producto del pedido."}, status=404)
+    if status not in OrderItem.Status.values:
+        return JsonResponse({"error": "El estado del producto no es válido."}, status=400)
+    if item.order.is_voided or item.approval_status != OrderItem.ApprovalStatus.APPROVED:
+        return JsonResponse({"error": "El pedido debe estar aprobado y activo antes de actualizar sus productos."}, status=409)
+    if status == OrderItem.Status.DELIVERED:
+        if not _allowed(request, "deliver_orders", "manage_orders"):
+            return JsonResponse({"error": "No tienes permiso para entregar pedidos."}, status=403)
+    elif (
+        status == OrderItem.Status.READY
+        and item.fulfillment == OrderItem.Fulfillment.KITCHEN
+        and _allowed(request, "deliver_orders")
+    ):
+        if item.status not in {OrderItem.Status.PENDING, OrderItem.Status.COOKING}:
+            return JsonResponse({"error": "El producto ya no está pendiente de preparación."}, status=409)
+        item.ready_source = OrderItem.ReadySource.WAITER
+        item.ready_by = request.user
+        item.ready_at = timezone.now()
+    elif status in {
+        OrderItem.Status.PENDING,
+        OrderItem.Status.COOKING,
+        OrderItem.Status.READY,
+    } and item.fulfillment == OrderItem.Fulfillment.KITCHEN:
+        if not _allowed(request, "manage_kitchen", "manage_orders"):
+            return JsonResponse({"error": "No tienes permiso para actualizar la comanda de cocina."}, status=403)
+        if status == OrderItem.Status.READY:
+            item.ready_source = OrderItem.ReadySource.KITCHEN
+            item.ready_by = request.user
+            item.ready_at = timezone.now()
+        else:
+            item.ready_source = ""
+            item.ready_by = None
+            item.ready_at = None
+    else:
+        return JsonResponse({"error": "Los pedidos solo se pueden marcar como entregados desde el panel administrativo."}, status=400)
+    item.status = status
+    item.save(update_fields=["status", "ready_source", "ready_by", "ready_at"])
+    return JsonResponse({"id": str(item.pk), "status": item.status})
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def payments(request):
+    if not _allowed(request, "view_payments"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para ver los cobros."}, status=status)
+    if request.method == "GET":
+        floor_id = request.GET.get("floorId", "")
+        table_value = request.GET.get("tableId", "")
+        if not floor_id and not table_value:
+            summaries = []
+            for table_floor, table_id in Order.objects.order_by().values_list("floor_id", "table_id").distinct():
+                if table_floor == "mostrador":
+                    continue
+                table_orders = _orders_for_table(table_floor, table_id, active_orders_only=True)
+                if not table_orders:
+                    continue
+                summaries.append({
+                    "floorId": table_floor,
+                    "floorName": table_orders[0]["floorName"],
+                    "tableId": table_id,
+                    "tableName": table_orders[0]["tableName"],
+                    "orders": table_orders,
+                    "total": sum(order["total"] for order in table_orders),
+                    "paid": sum(order["paid"] for order in table_orders),
+                    "balanceDue": sum(order["balanceDue"] for order in table_orders),
+                })
+            return JsonResponse({"tables": summaries})
+        try:
+            table_id = int(table_value)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Selecciona una mesa válida."}, status=400)
+        if not floor_id or table_id < 1:
+            return JsonResponse({"error": "Selecciona una mesa válida."}, status=400)
+        table_orders = _orders_for_table(floor_id, table_id, active_orders_only=True)
+        return JsonResponse({"payments": [
+            {
+                "id": payment.pk,
+                "amount": float(payment.amount),
+                "method": payment.method,
+                "customer": payment.customer,
+                "details": payment.details,
+                "createdAt": payment.created_at.isoformat(),
+            }
+            for payment in Payment.objects.filter(floor_id=floor_id, table_id=table_id)
+        ], "orders": table_orders})
+    if not _allowed(request, "manage_payments"):
+        return JsonResponse({"error": "No tienes permiso para registrar cobros."}, status=403)
+    try:
+        payload = _json_body(request)
+        floor_id = payload.get("floorId")
+        table_id = payload.get("tableId")
+        customer = payload.get("customer", "")
+        method = payload.get("method")
+        raw_details = payload.get("details", {})
+        amount = Decimal(str(payload.get("amount")))
+        if not isinstance(floor_id, str) or not floor_id.strip() or len(floor_id) > 64:
+            raise ValueError("Selecciona un piso válido.")
+        if type(table_id) is not int or table_id < 1:
+            raise ValueError("Selecciona una mesa válida.")
+        if not isinstance(customer, str) or len(customer) > 80:
+            raise ValueError("El comensal seleccionado no es válido.")
+        if method not in Payment.Method.values:
+            raise ValueError("Selecciona un método de pago válido.")
+        if not amount.is_finite() or amount <= 0 or amount > Decimal("99999999.99"):
+            raise ValueError("El monto debe ser mayor que cero.")
+        details = _validate_payment_details(method, raw_details, amount)
+    except (ValueError, InvalidOperation, TypeError) as error:
+        message = str(error) or "El monto del cobro no es válido."
+        return JsonResponse({"error": message}, status=400)
+    with transaction.atomic():
+        table_orders = list(
+            Order.objects.select_for_update().filter(floor_id=floor_id.strip(), table_id=table_id, is_voided=False)
+            .prefetch_related("items")
+            .order_by("created_at")
+        )
+        paid = _paid_by_order(floor_id.strip(), table_id)
+        allocations = []
+        remaining_amount = amount.quantize(Decimal("0.01"))
+        eligible = [order for order in table_orders if not customer or order.customer == customer]
+        for order in eligible:
+            total = _order_amounts(order)["total"]
+            due = max(Decimal("0.00"), total - paid.get(str(order.pk), Decimal("0.00")))
+            allocation = min(due, remaining_amount)
+            if allocation > 0:
+                allocations.append({"orderId": str(order.pk), "amount": str(allocation)})
+                remaining_amount -= allocation
+            if remaining_amount <= 0:
+                break
+        if remaining_amount > 0:
+            return JsonResponse({"error": "El monto supera el saldo pendiente de la selección."}, status=400)
+        if not allocations:
+            return JsonResponse({"error": "La selección no tiene saldo pendiente."}, status=400)
+        payment = Payment.objects.create(
+            floor_id=floor_id.strip(),
+            table_id=table_id,
+            amount=amount.quantize(Decimal("0.01")),
+            method=method,
+            customer=customer.strip(),
+            allocations=allocations,
+            details=details,
+        )
+        receipt = _create_payment_receipt(payment)
+        session_reset = _rollover_table_session_if_settled(
+            floor_id.strip(),
+            table_id,
+            request.user,
+        )
+    return JsonResponse({
+        "payment": {
+            "id": payment.pk,
+            "amount": float(payment.amount),
+            "method": payment.method,
+            "customer": payment.customer,
+            "details": payment.details,
+            "createdAt": payment.created_at.isoformat(),
+        },
+        "receipt": receipt,
+        "allocations": allocations,
+        "sessionReset": session_reset,
+    }, status=201)
+
+
+@require_GET
+@csrf_protect
+def receipts(request):
+    if not _allowed(request, "view_payments"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para consultar los comprobantes guardados."}, status=status)
+    saved = PaymentReceipt.objects.select_related("payment")[:100]
+    return JsonResponse({"receipts": [_receipt_json(receipt) for receipt in saved]})
