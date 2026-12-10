@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import threading
 import uuid
 from decimal import Decimal, InvalidOperation
 
@@ -137,6 +138,10 @@ def dashboard_status(request):
         "lanEnabled": os.getenv("MESA_LAN_ENABLED", "false").lower() == "true",
         "lanUrl": os.getenv("MESA_PUBLIC_URL", "") if os.getenv("MESA_LAN_ENABLED") == "true" else "",
         "https": request.is_secure(),
+        "shutdownEnabled": (
+            os.getenv("MESA_SHUTDOWN_ENABLED") == "true"
+            and request.META.get("REMOTE_ADDR") in {"127.0.0.1", "::1"}
+        ),
         "username": request.user.get_username() if authenticated else "",
         "permissions": sorted({
             permission.rsplit(".", 1)[-1]
@@ -144,6 +149,26 @@ def dashboard_status(request):
             if permission.startswith("restaurants.")
         }) if authenticated and not request.user.is_superuser else list(CAPABILITY_CODENAMES) if authenticated else [],
     })
+
+
+@require_POST
+@csrf_protect
+def shutdown_desktop_app(request):
+    if request.META.get("REMOTE_ADDR") not in {"127.0.0.1", "::1"}:
+        return JsonResponse({"error": "Mesa solo se puede apagar desde la computadora anfitriona."}, status=403)
+    if os.getenv("MESA_SHUTDOWN_ENABLED") != "true":
+        return JsonResponse({"error": "El apagado desde el panel solo está disponible en el autoejecutable."}, status=503)
+    if not request.user.is_authenticated or not request.user.is_staff or not request.user.is_active:
+        return _auth_error(request)
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "Solo la cuenta propietaria puede apagar Mesa."}, status=403)
+
+    from config.runtime import shutdown_requested
+
+    shutdown_timer = threading.Timer(0.75, shutdown_requested.set)
+    shutdown_timer.daemon = True
+    shutdown_timer.start()
+    return JsonResponse({"shuttingDown": True})
 
 
 @require_GET

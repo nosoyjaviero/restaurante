@@ -39,7 +39,7 @@ Los instaladores listos para usar se generan automáticamente en **GitHub Releas
   - `mesa_<version>_<arch>.deb` — Para Debian, Ubuntu y Linux Mint (`sudo apt install ./mesa_*.deb`).
   - `Mesa-linux-<arch>-<version>.tar.gz` — Paquete universal para cualquier distribución; descomprime y ejecuta `./install.sh` (sin root instala en `~/.local`, con `sudo` instala en `/opt/mesa`).
 
-Al abrir Mesa, funciona en segundo plano desde el ícono en la bandeja del sistema (sin ventana de consola negra) y abre automáticamente el panel en el navegador predeterminado. Desde el ícono de la bandeja puedes abrir el panel, el menú QR, la app de mesera, copiar el enlace Wi‑Fi, abrir la carpeta de datos o cerrar Mesa. Si vuelves a abrir Mesa cuando ya está activa, abrirá la pestaña del navegador sin duplicar procesos.
+Al abrir Mesa, funciona en segundo plano desde el ícono en la bandeja del sistema (sin ventana de consola negra) y abre automáticamente el panel en el navegador predeterminado. La cuenta propietaria también puede apagar el autoejecutable con el botón **Apagar Mesa** del panel; la acción pide confirmación y cierra el panel y el acceso Wi‑Fi. Desde el ícono de la bandeja puedes abrir el panel, el menú QR, la app de mesera, copiar el enlace Wi‑Fi, abrir la carpeta de datos o salir de Mesa. Si vuelves a abrir Mesa cuando ya está activa, abrirá la pestaña del navegador sin duplicar procesos.
 
 Los datos del restaurante (base SQLite, imágenes del menú, comprobantes, puerto guardado, registros de diagnóstico y clave local) se conservan fuera de la carpeta del programa, por lo que actualizar o desinstalar no borra tu información:
 

@@ -14,6 +14,7 @@ from apps.common.dashboard_views import (
     guest_csrf_token,
     login_dashboard,
     logout_dashboard,
+    shutdown_desktop_app,
     setup_dashboard,
 )
 from apps.common.staff_views import (
@@ -38,6 +39,7 @@ urlpatterns = [
     path("api/auth/login/", login_dashboard, name="dashboard-login"),
     path("api/auth/logout/", logout_dashboard, name="dashboard-logout"),
     path("api/auth/password/", change_dashboard_password, name="dashboard-password"),
+    path("api/system/shutdown/", shutdown_desktop_app, name="desktop-shutdown"),
     path("api/business/", dashboard_business, name="dashboard-business"),
     path("api/business/branding/", dashboard_business_branding, name="business-branding"),
     path("api/business/logo/", dashboard_business_logo, name="business-logo"),

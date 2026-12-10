@@ -93,6 +93,52 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(set(response.json()), {"csrfToken"})
         self.assertTrue(response.json()["csrfToken"])
 
+    def test_desktop_shutdown_requires_local_owner_and_autoexecutable(self):
+        self.configure_dashboard()
+        shutdown_url = reverse("desktop-shutdown")
+
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}):
+            local_status = self.client.get(reverse("dashboard-status")).json()
+            remote_status = self.client.get(
+                reverse("dashboard-status"),
+                REMOTE_ADDR="192.168.1.50",
+            ).json()
+        self.assertTrue(local_status["shutdownEnabled"])
+        self.assertFalse(remote_status["shutdownEnabled"])
+
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "false"}):
+            unavailable = self.request_json(shutdown_url, {})
+        self.assertEqual(unavailable.status_code, 503)
+
+        remote = self.request_json(shutdown_url, {}, REMOTE_ADDR="192.168.1.50")
+        self.assertEqual(remote.status_code, 403)
+
+        staff_user = get_user_model().objects.create_user(
+            username="staff-shutdown-test",
+            password="staff-long-password",
+            is_staff=True,
+        )
+        self.client.logout()
+        self.client.force_login(staff_user)
+        self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}):
+            denied = self.request_json(shutdown_url, {})
+        self.assertEqual(denied.status_code, 403)
+
+        owner = get_user_model().objects.get(username="admin")
+        self.client.force_login(owner)
+        self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
+        with (
+            patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}),
+            patch("apps.common.dashboard_views.threading.Timer") as shutdown_timer,
+        ):
+            accepted = self.request_json(shutdown_url, {})
+
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(accepted.json(), {"shuttingDown": True})
+        shutdown_timer.assert_called_once()
+        shutdown_timer.return_value.start.assert_called_once_with()
+
     def test_theme_palette_is_validated_and_shared_with_guest_menu(self):
         self.configure_dashboard()
         palette = {

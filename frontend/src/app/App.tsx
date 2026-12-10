@@ -14,6 +14,7 @@ import {
   Minimize2,
   Menu as MenuIcon,
   Moon,
+  Power,
   QrCode,
   ReceiptText,
   Settings,
@@ -132,6 +133,8 @@ function AppContent() {
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState("");
+  const [shutdownError, setShutdownError] = useState("");
+  const [shutdownPending, setShutdownPending] = useState(false);
   const [categories, setCategories] = useState<MenuCategory[]>([]);
   const [products, setProducts] = useState<MenuProduct[]>([]);
   const [inventoryIngredients, setInventoryIngredients] = useState<InventoryIngredient[]>([]);
@@ -991,6 +994,20 @@ function AppContent() {
     }
   };
 
+  const shutdownMesa = async () => {
+    if (!authStatus?.isOwner || !authStatus.shutdownEnabled || shutdownPending) return;
+    if (!window.confirm("¿Apagar Mesa? Se cerrarán el panel y el acceso desde otros dispositivos hasta que vuelvas a abrir el autoejecutable.")) return;
+
+    setShutdownError("");
+    setShutdownPending(true);
+    try {
+      await dashboardRequest("/api/system/shutdown/", "POST", authStatus.csrfToken);
+    } catch (requestError) {
+      setShutdownError(requestError instanceof Error ? requestError.message : "No se pudo apagar Mesa.");
+      setShutdownPending(false);
+    }
+  };
+
   if (publicMenu || section === "cliente") {
     return <CustomerMenu categories={categories} products={products} pricing={pricing} orders={customerOrders} members={customerMembers} table={customerTable} sessionId={customerSessionId} qrToken={new URLSearchParams(window.location.search).get("qrToken") || ""} sessionStatus={customerSessionStatus} accessRequestName={customerAccessName} finalReceipt={customerFinalReceipt} requireOrderApproval={customerRequiresOrderApproval} waiterCall={customerWaiterCall} businessName={businessName} logoUrl={businessLogoUrl} onPlaceOrder={createGuestOrder} onRequestAccess={requestCustomerAccess} onCallWaiter={callWaiter} onRequestPayment={createGuestPaymentRequest} onGetPaymentRequest={getGuestPaymentRequest} onRecordProductView={recordGuestProductView} onGetProductReviews={getPublicProductReviews} onGetEligibleReviews={getGuestProductReviews} onSubmitProductReview={submitGuestProductReview} orderError={customerError} theme={theme} showBack={!publicMenu} onToggleTheme={() => setTheme((current) => current === "dark" ? "light" : "dark")} onClose={() => {
       window.history.replaceState({}, "", "/");
@@ -1127,6 +1144,9 @@ function AppContent() {
               </nav>
             </div>
             <span className="open-status"><i /> Abierto</span>
+            {authStatus.isOwner && authStatus.shutdownEnabled && <button type="button" className="button button-danger shutdown-button" onClick={() => void shutdownMesa()} disabled={shutdownPending}>
+              <Power size={15} />{shutdownPending ? "Apagando..." : "Apagar Mesa"}
+            </button>}
             <button className="icon-button fullscreen-toggle" aria-label={isFullscreen ? "Salir de pantalla completa" : "Abrir panel en pantalla completa"} title={isFullscreen ? "Salir de pantalla completa" : "Pantalla completa"} onClick={() => void toggleFullscreen()}>
               {isFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
             </button>
@@ -1141,6 +1161,7 @@ function AppContent() {
           </div>
         </header>
         {fullscreenError && <p className="fullscreen-error" role="status">{fullscreenError}</p>}
+        {shutdownError && <p className="fullscreen-error" role="alert">{shutdownError}</p>}
         {section === "menu" && catalogError && <p className="page-content form-error" role="alert">{catalogError}</p>}
         {ordersError && ["pedidos", "salon", "qr"].includes(section) && <p className="page-content form-error" role="alert">{ordersError}</p>}
 

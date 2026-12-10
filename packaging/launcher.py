@@ -565,6 +565,7 @@ def prepare_runtime(data_dir: Path | None = None) -> Path:
     os.environ["MESA_FRONTEND_DIST"] = str(frontend_dir)
     os.environ["MESA_LAN_ENABLED"] = "true" if lan_mode else "false"
     os.environ["MESA_LAN_GUEST_ONLY"] = "true" if lan_mode else "false"
+    os.environ["MESA_SHUTDOWN_ENABLED"] = "true"
     if lan_mode:
         certificate_path, private_key_path = ensure_lan_certificate(data_dir, bind_host)
         os.environ["MESA_HTTPS"] = "true"
@@ -609,6 +610,7 @@ def _run_tray(
     data_dir: Path,
     log_path: Path,
     stop_servers,
+    shutdown_requested: threading.Event,
     server_threads: list[threading.Thread],
     server_errors: list[Exception],
 ) -> bool:
@@ -673,6 +675,10 @@ def _run_tray(
 
     def monitor_servers() -> None:
         while not stop_requested.is_set():
+            if shutdown_requested.is_set():
+                _log_and_print("Cerrando Mesa por solicitud del panel...")
+                quit_app(icon)
+                return
             if server_errors or not all(thread.is_alive() for thread in server_threads):
                 icon.stop()
                 return
@@ -732,6 +738,9 @@ def main(argv: list[str] | None = None) -> int:
         import django
 
         django.setup()
+        from config.runtime import shutdown_requested
+
+        shutdown_requested.clear()
 
         from django.core.management import call_command
         application = importlib.import_module("config.wsgi").application
@@ -840,13 +849,18 @@ def main(argv: list[str] | None = None) -> int:
                 data_dir=data_dir,
                 log_path=log_path,
                 stop_servers=stop_servers,
+                shutdown_requested=shutdown_requested,
                 server_threads=server_threads,
                 server_errors=server_errors,
             )
 
         if not tray_used:
             while all(server_thread.is_alive() for server_thread in server_threads) and not server_errors:
-                server_threads[0].join(timeout=1)
+                if shutdown_requested.wait(0.25):
+                    _log_and_print("Cerrando Mesa por solicitud del panel...")
+                    stop_servers()
+                    break
+                server_threads[0].join(timeout=0.25)
 
         if server_errors:
             raise RuntimeError("El servidor Django se detuvo.") from server_errors[0]

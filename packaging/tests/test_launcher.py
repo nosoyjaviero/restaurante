@@ -181,6 +181,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertTrue((data_dir / "django_secret_key").is_file())
                 self.assertEqual(os.environ["DJANGO_DB_PATH"], str(data_dir / "mesa.sqlite3"))
                 self.assertEqual(os.environ["MESA_LAN_ENABLED"], "false")
+                self.assertEqual(os.environ["MESA_SHUTDOWN_ENABLED"], "true")
                 self.assertEqual(os.environ["MESA_HTTPS"], "false")
                 self.assertEqual(os.environ["MESA_APP_VERSION"], launcher.app_version())
 

@@ -8,6 +8,7 @@ export type DashboardAuthStatus = {
   lanEnabled: boolean;
   lanUrl: string;
   https: boolean;
+  shutdownEnabled: boolean;
   username: string;
   permissions: string[];
 };
