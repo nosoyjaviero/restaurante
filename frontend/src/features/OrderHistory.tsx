@@ -5,8 +5,48 @@ import type { GuestOrder } from "./models";
 import FinancialAuditHistory from "./FinancialAuditHistory";
 import { useCurrency } from "../app/currency";
 
-type HistoricalOrder = GuestOrder & { isVoided: boolean };
+type LifecyclePayment = {
+  id: number;
+  amount: number;
+  method: string;
+  paidAt: string;
+  recordedBy: string | null;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+};
+type LifecycleWaiterCall = {
+  requestedAt: string;
+  callerName: string;
+  status: "pending" | "attended" | "expired";
+  attendedAt: string | null;
+  attendedBy: string | null;
+};
+type OrderLifecycle = {
+  qrRequest: {
+    requestedAt: string;
+    customerName: string;
+    approvedAt: string | null;
+    approvedBy: string | null;
+    closedAt: string | null;
+    closedBy: string | null;
+  } | null;
+  orderRequestedAt: string;
+  orderApprovedAt: string | null;
+  orderApprovedBy: string | null;
+  payments: LifecyclePayment[];
+  waiterCalls: LifecycleWaiterCall[];
+};
+type HistoricalOrder = GuestOrder & { isVoided: boolean; lifecycle: OrderLifecycle };
 type DraftLine = { id: string; name: string; quantity: number; unitPrice: number };
+
+const formatHistoryDateTime = (value: string | null | undefined) =>
+  value ? new Date(value).toLocaleString("es-CR") : "No registrado";
+const paymentMethodLabels: Record<string, string> = {
+  cash: "Efectivo",
+  sinpe: "SINPE Móvil",
+  card: "Tarjeta",
+  other: "Otro",
+};
 
 const localToday = () => {
   const date = new Date();
@@ -94,7 +134,7 @@ function OrderHistory({ csrfToken }: { csrfToken: string }) {
   };
 
   return <section className="order-history-panel">
-    <header className="order-history-heading"><div><span className="eyebrow">SOLO CUENTA PROPIETARIA</span><h2><History size={18} /> Historial y correcciones</h2><p>Busca pedidos de un día y corrige o anula los que no tengan pagos registrados. Cada cambio guarda el motivo, la cuenta y los datos anteriores.</p></div></header>
+    <header className="order-history-heading"><div><span className="eyebrow">SOLO CUENTA PROPIETARIA</span><h2><History size={18} /> Historial y correcciones</h2><p>Consulta el ciclo del pedido, desde el acceso QR y la aprobación hasta la entrega y los pagos. Las acciones nuevas registran hora y responsable; los datos que no se guardaban antes no se pueden reconstruir.</p></div></header>
     <form className="order-history-filters" onSubmit={(event) => { event.preventDefault(); void loadOrders(); }}>
       <label><CalendarDays size={15} /> Día<input type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} required /></label>
       <label className="order-history-search"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Cliente, mesa, producto o folio" /></label>
@@ -106,6 +146,46 @@ function OrderHistory({ csrfToken }: { csrfToken: string }) {
       return <article className={`order-history-card ${order.isVoided ? "voided" : ""}`} key={order.id}>
         <div className="order-history-card-heading"><div><strong>{order.tableName} · {order.customer}</strong><span><Clock3 size={13} /> {new Date(order.createdAt).toLocaleString("es-CR")} · Folio {order.id}</span></div><div><strong>{formatMoney(order.total ?? 0)}</strong><small>{order.isVoided ? "Anulado" : hasPayments ? `Pagado ${formatMoney(order.paid ?? 0)}` : "Sin pagos"}</small></div></div>
         <div className="order-history-items">{order.items.map((item) => <span key={item.id}>{item.quantity}× {item.name} · {formatMoney(item.unitPrice)}</span>)}</div>
+        <details className="order-lifecycle">
+          <summary>Ver ciclo completo del pedido</summary>
+          <div className="order-lifecycle-grid">
+            <section>
+              <strong>Acceso por QR</strong>
+              {order.lifecycle.qrRequest ? <>
+                <p>Solicitud de {order.lifecycle.qrRequest.customerName}: {formatHistoryDateTime(order.lifecycle.qrRequest.requestedAt)}</p>
+                <p>Aprobación: {formatHistoryDateTime(order.lifecycle.qrRequest.approvedAt)}{order.lifecycle.qrRequest.approvedBy ? ` · ${order.lifecycle.qrRequest.approvedBy}` : ""}</p>
+                <p>Cierre de sesión: {formatHistoryDateTime(order.lifecycle.qrRequest.closedAt)}{order.lifecycle.qrRequest.closedBy ? ` · ${order.lifecycle.qrRequest.closedBy}` : ""}</p>
+              </> : <p>No se originó desde una sesión QR.</p>}
+            </section>
+            <section>
+              <strong>Solicitud y aprobación de la orden</strong>
+              <p>Solicitada: {formatHistoryDateTime(order.lifecycle.orderRequestedAt)}</p>
+              <p>Aprobada: {formatHistoryDateTime(order.lifecycle.orderApprovedAt)}{order.lifecycle.orderApprovedBy ? ` · ${order.lifecycle.orderApprovedBy}` : ""}</p>
+            </section>
+            <section>
+              <strong>Preparación y entrega</strong>
+              {order.items.map((item) => <p key={item.id}>
+                {item.quantity}× {item.name}: revisión {formatHistoryDateTime(item.reviewedAt)}{item.reviewedBy ? ` · ${item.reviewedBy}` : ""};
+                {" "}listo {formatHistoryDateTime(item.readyAt)}{item.readyBy ? ` · ${item.readyBy}` : ""};
+                {" "}entregado {formatHistoryDateTime(item.deliveredAt)}{item.deliveredBy ? ` · ${item.deliveredBy}` : ""}
+              </p>)}
+            </section>
+            <section>
+              <strong>Pagos registrados</strong>
+              {order.lifecycle.payments.length ? order.lifecycle.payments.map((payment) => <p key={payment.id}>
+                {formatMoney(payment.amount)} · {paymentMethodLabels[payment.method] ?? payment.method} · {formatHistoryDateTime(payment.paidAt)}
+                {` · Registró: ${payment.recordedBy ?? "No registrado"}`}
+                {payment.reviewedAt && ` · Aprobó: ${payment.reviewedBy ?? "No identificado"} (${formatHistoryDateTime(payment.reviewedAt)})`}
+              </p>) : <p>Sin pagos registrados.</p>}
+            </section>
+            <section>
+              <strong>Llamadas al mesero</strong>
+              {order.lifecycle.waiterCalls.length ? order.lifecycle.waiterCalls.map((call, index) => <p key={`${call.requestedAt}-${index}`}>
+                {call.callerName} solicitó atención: {formatHistoryDateTime(call.requestedAt)} · {call.status === "attended" ? `Atendió ${call.attendedBy ?? "No identificado"} (${formatHistoryDateTime(call.attendedAt)})` : call.status === "expired" ? "Expirada" : "Pendiente"}
+              </p>) : <p>Sin llamadas registradas.</p>}
+            </section>
+          </div>
+        </details>
         {hasPayments && !order.isVoided && <p className="order-history-warning">Tiene pagos: no se puede borrar ni reescribir. Requiere un ajuste financiero separado para conservar el comprobante original.</p>}
         <div className="order-history-actions">
           {!order.isVoided && !hasPayments && <>

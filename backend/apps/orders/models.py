@@ -27,9 +27,29 @@ class TableSession(models.Model):
         OPEN = "open", "Abierta"
         CLOSED = "closed", "Cerrada"
 
+    class ApprovalStatus(models.TextChoices):
+        PENDING = "pending", "Pendiente"
+        APPROVED = "approved", "Aprobada"
+        REJECTED = "rejected", "Rechazada"
+
     access = models.ForeignKey(TableAccess, on_delete=models.PROTECT, related_name="sessions")
     status = models.CharField(max_length=8, choices=Status.choices, default=Status.OPEN)
+    approval_status = models.CharField(
+        max_length=8,
+        choices=ApprovalStatus.choices,
+        default=ApprovalStatus.APPROVED,
+    )
+    guest_name = models.CharField(max_length=80, blank=True)
+    approval_reviewed_at = models.DateTimeField(null=True, blank=True)
+    approval_reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_table_access_requests",
+    )
     opened_at = models.DateTimeField(auto_now_add=True)
+    last_activity_at = models.DateTimeField(null=True, blank=True)
     closed_at = models.DateTimeField(null=True, blank=True)
     closed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -48,6 +68,12 @@ class TableSession(models.Model):
                 name="orders_one_open_session_per_access",
             ),
         ]
+
+
+class GuestTablePresence(models.Model):
+    client_id = models.UUIDField(unique=True)
+    session = models.ForeignKey(TableSession, on_delete=models.PROTECT, related_name="guest_clients")
+    updated_at = models.DateTimeField(auto_now=True)
 
 
 class WaiterCall(models.Model):
@@ -96,6 +122,7 @@ class Order(models.Model):
     order_type = models.CharField(max_length=8, choices=Type.choices, default=Type.TABLE)
     seat_index = models.PositiveSmallIntegerField(null=True, blank=True)
     customer = models.CharField(max_length=80)
+    client_id = models.UUIDField(null=True, blank=True, db_index=True)
     tax_rate = models.DecimalField(
         max_digits=5,
         decimal_places=2,
@@ -174,6 +201,7 @@ class OrderItem(models.Model):
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
     original_unit_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    inventory_recipe_snapshot = models.JSONField(default=list, blank=True)
     fulfillment = models.CharField(max_length=8, choices=Fulfillment.choices, default=Fulfillment.KITCHEN)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     approval_status = models.CharField(
@@ -199,6 +227,14 @@ class OrderItem(models.Model):
         related_name="ready_restaurant_order_items",
     )
     ready_at = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    delivered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="delivered_restaurant_order_items",
+    )
     prepare_qr_token = models.CharField(max_length=255, blank=True)
     ready_qr_token = models.CharField(max_length=255, blank=True)
 
@@ -220,6 +256,13 @@ class Payment(models.Model):
     customer = models.CharField(max_length=80, blank=True)
     allocations = models.JSONField(default=list)
     details = models.JSONField(default=dict, blank=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="recorded_restaurant_payments",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

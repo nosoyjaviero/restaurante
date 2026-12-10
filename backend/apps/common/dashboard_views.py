@@ -64,7 +64,40 @@ def _business_profile_json(profile):
         "serviceChargeRate": float(profile.service_charge_rate),
         "receiptPaperWidth": profile.receipt_paper_width,
         "receiptFooter": profile.receipt_footer,
+        "themePalette": profile.theme_palette or {},
+        "requireGuestOrderApproval": profile.require_guest_order_approval,
     }
+
+
+def _validated_theme_palette(value):
+    modes = ("light", "dark")
+    colors = (
+        "accent",
+        "background",
+        "surface",
+        "elevatedSurface",
+        "text",
+        "mutedText",
+        "border",
+        "success",
+        "warning",
+        "danger",
+    )
+    if not isinstance(value, dict) or set(value) != set(modes):
+        raise ValueError("La paleta debe incluir los modos claro y oscuro.")
+
+    palette = {}
+    for mode in modes:
+        mode_colors = value[mode]
+        if not isinstance(mode_colors, dict) or set(mode_colors) != set(colors):
+            raise ValueError(f"La paleta del modo {mode} está incompleta.")
+        palette[mode] = {}
+        for color in colors:
+            color_value = mode_colors[color]
+            if not isinstance(color_value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color_value):
+                raise ValueError("Cada color debe usar el formato HEX #RRGGBB.")
+            palette[mode][color] = color_value.upper()
+    return palette
 
 
 def _validated_logo(upload):
@@ -207,6 +240,8 @@ def dashboard_business(request):
         "name", "cedulaJuridica", "address", "phone", "email",
         "taxEnabled", "taxRate", "serviceChargeEnabled", "serviceChargeRate",
         "receiptPaperWidth", "receiptFooter",
+        "themePalette",
+        "requireGuestOrderApproval",
     }
     if set(data) - allowed_fields:
         return JsonResponse({"error": "La solicitud contiene campos no permitidos."}, status=400)
@@ -231,6 +266,7 @@ def dashboard_business(request):
     for field, model_field in (
         ("taxEnabled", "tax_enabled"),
         ("serviceChargeEnabled", "service_charge_enabled"),
+        ("requireGuestOrderApproval", "require_guest_order_approval"),
     ):
         value = data.get(field, getattr(profile, model_field))
         if not isinstance(value, bool):
@@ -256,6 +292,11 @@ def dashboard_business(request):
         return JsonResponse({"error": "El mensaje al pie debe tener 240 caracteres o menos."}, status=400)
     profile.receipt_paper_width = paper_width
     profile.receipt_footer = receipt_footer.strip()
+    if "themePalette" in data:
+        try:
+            profile.theme_palette = _validated_theme_palette(data["themePalette"])
+        except ValueError as error:
+            return JsonResponse({"error": str(error)}, status=400)
 
     profile.save()
     return JsonResponse(_business_profile_json(profile))
@@ -268,6 +309,7 @@ def dashboard_business_branding(request):
         "name": profile.name,
         "logoUrl": profile.logo.url if profile.logo else "",
         "receiptPaperWidth": profile.receipt_paper_width,
+        "themePalette": profile.theme_palette or {},
     })
 
 

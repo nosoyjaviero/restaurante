@@ -14,12 +14,13 @@ type CounterSale = {
   createdAt: string;
 };
 
-function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing }: {
+function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing, onInventoryChanged }: {
   csrfToken: string;
   canCheckout: boolean;
   categories: MenuCategory[];
   products: MenuProduct[];
   pricing: FeeSettings;
+  onInventoryChanged: () => Promise<void>;
 }) {
   const { formatMoney } = useCurrency();
   const [query, setQuery] = useState("");
@@ -123,6 +124,7 @@ function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing
       setLastFour("");
       setNotice(`Venta ${result.order.id} registrada y cobrada por ${formatMoney(result.payment.amount)}.`);
       await loadSales();
+      void onInventoryChanged().catch((requestError: unknown) => console.error("No se pudo actualizar el inventario después de la venta.", requestError));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "No se pudo completar la venta.");
     } finally {

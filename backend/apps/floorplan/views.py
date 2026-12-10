@@ -115,7 +115,8 @@ def _validate_table(table):
 
 def _validate_loose_chair(chair):
     expected = {"id", "x", "y", "angle", "pairId"}
-    if not isinstance(chair, dict) or set(chair) != expected:
+    allowed = expected | {"qrEnabled"}
+    if not isinstance(chair, dict) or not expected.issubset(chair) or set(chair) - allowed:
         raise ValueError("La configuración de una silla sin mesa no es válida.")
     chair_id = chair["id"]
     pair_id = chair["pairId"]
@@ -123,12 +124,16 @@ def _validate_loose_chair(chair):
         raise ValueError("El identificador de una silla no es válido.")
     if pair_id is not None and (not isinstance(pair_id, str) or not pair_id.strip() or len(pair_id) > 40):
         raise ValueError("El identificador de la pareja de sillas no es válido.")
+    qr_enabled = chair.get("qrEnabled", True)
+    if not isinstance(qr_enabled, bool):
+        raise ValueError("El estado del código QR de la silla no es válido.")
     return {
         "id": chair_id,
         "x": _finite_number(chair["x"], "la posición horizontal de una silla"),
         "y": _finite_number(chair["y"], "la posición vertical de una silla"),
         "angle": _finite_number(chair["angle"], "el ángulo de una silla", 0, 360),
         "pairId": pair_id,
+        "qrEnabled": qr_enabled,
     }
 
 
@@ -160,6 +165,10 @@ def _validate_floors(floors):
         validated_chairs = [_validate_loose_chair(chair) for chair in loose_chairs]
         if len({chair["id"] for chair in validated_chairs}) != len(validated_chairs):
             raise ValueError("No puede repetirse el identificador de una silla en el mismo piso.")
+        orderable_ids = {table["id"] for table in validated_tables}
+        orderable_ids.update(chair["id"] for chair in (bar or {}).get("chairs", []))
+        if orderable_ids.intersection(chair["id"] for chair in validated_chairs):
+            raise ValueError("Los identificadores de las sillas independientes deben ser únicos.")
         pair_counts = {}
         for chair in validated_chairs:
             if chair["pairId"]:
@@ -247,6 +256,15 @@ def floor_plan_tables(request):
                         "qrEnabled": chair["qrEnabled"],
                     }
                     for index, chair in enumerate((floor["bar"] or {}).get("chairs", []))
+                ] + [
+                    {
+                        "id": chair["id"],
+                        "name": f'Silla independiente {index + 1}',
+                        "seats": 0,
+                        "isIndependentChair": True,
+                        "qrEnabled": chair["qrEnabled"],
+                    }
+                    for index, chair in enumerate(floor.get("looseChairs", []))
                 ],
             }
             for floor in configuration.floors

@@ -14,7 +14,19 @@ def default_floor_layout():
                 {"id": 5, "x": 56, "y": 69, "seats": 4, "chairAngles": [0, 90, 180, 270], "shape": "round", "name": "Mesa 05"},
                 {"id": 6, "x": 81, "y": 69, "seats": 2, "chairAngles": [0, 180], "shape": "round", "name": "Mesa 06"},
             ],
-            "bar": {"name": "Bar", "x": 55, "y": 50, "width": 19, "height": 15},
+            "bar": {
+                "name": "Bar",
+                "x": 55,
+                "y": 50,
+                "width": 19,
+                "height": 15,
+                "chairs": [
+                    {"id": 7, "x": 46, "y": 38, "angle": 180, "qrEnabled": True},
+                    {"id": 8, "x": 52, "y": 38, "angle": 180, "qrEnabled": True},
+                    {"id": 9, "x": 58, "y": 38, "angle": 180, "qrEnabled": True},
+                    {"id": 10, "x": 64, "y": 38, "angle": 180, "qrEnabled": True},
+                ],
+            },
             "entrance": {"x": 86, "y": 82, "angle": 0},
         },
         {

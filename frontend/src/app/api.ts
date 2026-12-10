@@ -1,3 +1,5 @@
+import type { ThemePalette } from "./themePalette";
+
 export type DashboardAuthStatus = {
   configured: boolean;
   authenticated: boolean;
@@ -24,6 +26,8 @@ export type BusinessProfile = {
   serviceChargeRate: number;
   receiptPaperWidth: "58" | "80" | "a4";
   receiptFooter: string;
+  themePalette: ThemePalette;
+  requireGuestOrderApproval: boolean;
 };
 
 export type CurrencySettings = {
@@ -63,6 +67,13 @@ export async function dashboardRequest<T>(
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    const message = response.redirected || contentType.toLowerCase().includes("text/html")
+      ? "La solicitud llegó a una página web en vez de a la API. Comprueba que Mesa esté actualizado y que el backend esté activo; si lo ejecutas manualmente, aplica las migraciones."
+      : "El servidor devolvió una respuesta que no es JSON.";
+    throw new DashboardRequestError(message, response.status);
+  }
   const result = await response.json() as T & { error?: string };
   if (!response.ok) throw new DashboardRequestError(result.error ?? "No se pudo completar la solicitud.", response.status);
   return result;

@@ -10,6 +10,7 @@ FRONTEND_DIST_DIR = Path(os.getenv("MESA_FRONTEND_DIST", BASE_DIR.parent / "fron
 MEDIA_URL = "/media/"
 MEDIA_ROOT = Path(os.getenv("MESA_DATA_DIR", BASE_DIR / "data")) / "media"
 PRIVATE_UPLOAD_ROOT = Path(os.getenv("MESA_DATA_DIR", BASE_DIR / "data")) / "private_uploads"
+MESA_APP_VERSION = os.getenv("MESA_APP_VERSION", "development")
 
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 if not SECRET_KEY:

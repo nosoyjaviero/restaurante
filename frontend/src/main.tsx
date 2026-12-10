@@ -6,6 +6,7 @@ import "./styles/workflows.css";
 import "./styles/themes.css";
 import "./styles/settings.css";
 import "./styles/qr-checkout.css";
+import "./styles/palette.css";
 
 try {
   document.documentElement.dataset.theme = localStorage.getItem("mesa-theme") === "light" ? "light" : "dark";

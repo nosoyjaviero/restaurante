@@ -43,6 +43,8 @@ class BusinessProfile(models.Model):
         default="80",
     )
     receipt_footer = models.CharField(max_length=240, blank=True)
+    theme_palette = models.JSONField(default=dict, blank=True)
+    require_guest_order_approval = models.BooleanField(default=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

@@ -1,0 +1,342 @@
+:root {
+  --palette-accent: #71816A;
+  --palette-background: #F6F5F1;
+  --palette-surface: #FFFFFF;
+  --palette-elevated-surface: #F0EEE8;
+  --palette-text: #25251F;
+  --palette-muted-text: #77766F;
+  --palette-border: #E2DED4;
+  --palette-success: #2F7957;
+  --palette-warning: #B77A25;
+  --palette-danger: #B4463A;
+  --palette-on-accent: #FFFFFF;
+}
+
+:root[data-theme="dark"] {
+  --palette-accent: #A4BC96;
+  --palette-background: #151A17;
+  --palette-surface: #222925;
+  --palette-elevated-surface: #2B342E;
+  --palette-text: #EDF0EB;
+  --palette-muted-text: #AFB8AE;
+  --palette-border: #3B463F;
+  --palette-success: #63B78A;
+  --palette-warning: #E0B363;
+  --palette-danger: #E17F75;
+  --palette-on-accent: #1D241C;
+}
+
+:root[data-theme] {
+  --ink: var(--palette-text);
+  --muted: var(--palette-muted-text);
+  --line: var(--palette-border);
+  --green: var(--palette-accent);
+  --paper: var(--palette-surface);
+  color: var(--palette-text);
+  background: var(--palette-background);
+}
+
+body {
+  color: var(--palette-text);
+  background: var(--palette-background);
+}
+
+:root[data-theme] .main-area,
+:root[data-theme] .waiter-app-shell,
+:root[data-theme] .kitchen-app-shell {
+  background-color: var(--palette-background);
+}
+
+:root[data-theme] .sidebar,
+:root[data-theme] .settings-card,
+:root[data-theme] .restaurant-switcher,
+:root[data-theme] .metric-card,
+:root[data-theme] .panel,
+:root[data-theme] .orders-panel,
+:root[data-theme] .order-summary-strip,
+:root[data-theme] .order-card,
+:root[data-theme] .category-section,
+:root[data-theme] .catalog-section,
+:root[data-theme] .catalog-card,
+:root[data-theme] .product-create-form,
+:root[data-theme] .floor-canvas-wrap,
+:root[data-theme] .floor-side-panel,
+:root[data-theme] .table-account-card,
+:root[data-theme] .table-order-card,
+:root[data-theme] .my-order-card,
+:root[data-theme] .guest-payment-thanks,
+:root[data-theme] .dish-detail-modal,
+:root[data-theme] .receipt-archive-list,
+:root[data-theme] .receipt-archive-detail,
+:root[data-theme] .floor-orders-modal,
+:root[data-theme] .order-composer,
+:root[data-theme] .payment-modal {
+  color: var(--palette-text);
+  background-color: var(--palette-surface);
+  border-color: var(--line);
+}
+
+:root[data-theme] .topbar,
+:root[data-theme] .topbar-navigation-panel {
+  background-color: color-mix(in srgb, var(--palette-surface) 86%, transparent);
+  border-color: color-mix(in srgb, var(--palette-text) 12%, transparent);
+}
+
+:root[data-theme] .button-dark {
+  color: var(--palette-on-accent);
+  background-color: var(--palette-accent);
+}
+
+:root[data-theme] .button-dark:hover {
+  background-color: color-mix(in srgb, var(--palette-accent) 88%, var(--palette-text));
+}
+
+:root[data-theme] .button-light,
+:root[data-theme] .button-outline {
+  color: var(--palette-text);
+  background-color: var(--palette-surface);
+  border-color: var(--line);
+}
+
+:root[data-theme] .nav-link.active,
+:root[data-theme] .floor-tab.selected,
+:root[data-theme] .guest-floating-nav-item.active {
+  color: var(--palette-accent);
+  background-color: color-mix(in srgb, var(--palette-accent) 14%, var(--palette-surface));
+}
+
+:root[data-theme] input:not([type="color"]),
+:root[data-theme] select,
+:root[data-theme] textarea {
+  color: var(--palette-text);
+  background-color: var(--palette-surface);
+  border-color: var(--line);
+}
+
+:root[data-theme] .settings-form input:not([type="color"]),
+:root[data-theme] .settings-form select,
+:root[data-theme] .settings-form textarea,
+:root[data-theme] .guest-payment-form input:not([type="color"]),
+:root[data-theme] .guest-payment-form select {
+  color: var(--palette-text);
+  background-color: var(--palette-surface);
+  border-color: var(--line);
+}
+
+:root[data-theme] .page-heading h1,
+:root[data-theme] .panel-heading h2,
+:root[data-theme] .metric-number,
+:root[data-theme] .settings-card-heading h2,
+:root[data-theme] .catalog-heading h2,
+:root[data-theme] .catalog-card h3,
+:root[data-theme] .my-order-card strong,
+:root[data-theme] .guest-payment-thanks h2 {
+  color: var(--palette-text);
+}
+
+:root[data-theme] .page-heading p,
+:root[data-theme] .panel-heading p,
+:root[data-theme] .settings-card-heading p,
+:root[data-theme] .catalog-card p,
+:root[data-theme] .guest-payment-thanks p,
+:root[data-theme] .settings-form small {
+  color: var(--muted);
+}
+
+:root[data-theme] .status-chip.green,
+:root[data-theme] .status-chip.ready,
+:root[data-theme] .status-chip.delivered,
+:root[data-theme] .customer-item-status.ready,
+:root[data-theme] .customer-item-status.delivered,
+:root[data-theme] .settings-success {
+  color: var(--palette-success);
+  background-color: color-mix(in srgb, var(--palette-success) 14%, var(--palette-surface));
+}
+
+:root[data-theme] .status-chip.amber,
+:root[data-theme] .status-chip.pending,
+:root[data-theme] .status-chip.waiting,
+:root[data-theme] .customer-item-status.pending,
+:root[data-theme] .customer-item-status.waiting {
+  color: var(--palette-warning);
+  background-color: color-mix(in srgb, var(--palette-warning) 14%, var(--palette-surface));
+}
+
+:root[data-theme] .form-error,
+:root[data-theme] .settings-error,
+:root[data-theme] .status-chip.voided,
+:root[data-theme] .customer-item-status.rejected,
+:root[data-theme] .guest-payment-status.rejected {
+  color: var(--palette-danger);
+  background-color: color-mix(in srgb, var(--palette-danger) 14%, var(--palette-surface));
+}
+
+:root[data-theme] button:focus-visible,
+:root[data-theme] a:focus-visible,
+:root[data-theme] input:focus-visible {
+  outline-color: var(--palette-accent);
+}
+
+:root[data-theme] .theme-palette-preview {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid;
+  border-radius: 12px;
+}
+
+.theme-palette-preview-app {
+  display: grid;
+  gap: 10px;
+  max-width: 520px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 12px;
+  border: 1px solid;
+  border-radius: 9px;
+}
+
+.theme-palette-preview-app > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.theme-palette-preview-app > header strong {
+  color: var(--palette-accent);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+
+.theme-palette-preview-app > header span,
+.theme-palette-preview-app article > span {
+  color: var(--palette-muted-text);
+  font-size: 8px;
+}
+
+.theme-palette-preview-app article {
+  display: grid;
+  gap: 5px;
+  padding: 10px;
+  border: 1px solid;
+  border-radius: 7px;
+}
+
+.theme-palette-preview-app article > small {
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.theme-palette-preview-app article > strong {
+  font-size: 11px;
+}
+
+.theme-palette-preview-app article > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 3px;
+}
+
+.theme-palette-preview-app article > footer > b {
+  font-size: 10px;
+}
+
+.theme-palette-preview-app article button {
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 8px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.theme-palette-preview-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.theme-palette-preview-statuses span {
+  padding: 4px 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 7px;
+  font-weight: 700;
+}
+
+.theme-palette-preview-label {
+  color: var(--palette-muted-text);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.theme-palette-presets,
+.theme-palette-modes {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.theme-palette-preset-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.theme-palette-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.theme-palette-field {
+  display: grid;
+  gap: 6px;
+}
+
+.theme-palette-color-control {
+  min-width: 0;
+  height: 39px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--palette-background);
+}
+
+.theme-palette-color-control input[type="color"] {
+  width: 25px;
+  height: 25px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.theme-palette-color-control input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+@media (max-width: 600px) {
+  .theme-palette-fields {
+    grid-template-columns: 1fr;
+  }
+}

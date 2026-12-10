@@ -52,9 +52,22 @@ Windows puede mostrar una advertencia de SmartScreen o macOS de Gatekeeper porqu
 Al iniciar, Mesa detecta una IP privada activa y habilita los QR automáticamente en esa interfaz
 y en `127.0.0.1`; no se enlaza a todas las interfaces. Mesa genera y conserva un certificado HTTPS
 local para que los teléfonos puedan usar la cámara al escanear QR. Los teléfonos deben estar
-conectados a la misma Wi‑Fi. La primera visita muestra una advertencia porque el certificado es
-local y no proviene de una autoridad pública: continúa al sitio en cada teléfono para permitir la
-cámara. El panel de administración solo
+conectados a la misma Wi‑Fi. La primera vez, el sistema muestra el aviso de certificado no confiable
+hasta instalar y confiar en la autoridad certificadora local de Mesa en cada dispositivo. Después
+de actualizar Mesa, reiníciala para que genere la CA y el nuevo certificado:
+
+- Windows: `%LOCALAPPDATA%\Mesa\tls\ca-certificate.cer`. Ábrelo, selecciona **Instalar certificado**,
+  elige **Usuario actual** y almacénalo en **Entidades de certificación raíz de confianza**.
+- Android: transfiere ese archivo al teléfono y, en Seguridad, usa **Instalar certificado** >
+  **Certificado de CA**. El nombre exacto de los menús puede variar según el fabricante.
+- iPhone/iPad: transfiere e instala el perfil del certificado; luego ve a **Ajustes > General >
+  Información > Ajustes de confianza de los certificados** y habilita la confianza total para Mesa.
+
+La ruta del archivo es `~/Library/Application Support/Mesa/tls/ca-certificate.cer` en macOS y
+`~/.local/share/Mesa/tls/ca-certificate.cer` en Linux. Reinicia el navegador después de confiar en
+la CA. Transfiere únicamente `ca-certificate.cer`: **nunca compartas `ca-private-key.pem` ni
+`private-key.pem`**. La CA local permite validar HTTPS en la red privada; confíala solo en tus
+dispositivos y no la instales en equipos públicos. El panel de administración solo
 se permite desde la computadora anfitriona; por la Wi‑Fi se expone el menú QR y la app de mesera
 en `/waiter`. Esa app permite consultar pisos, buscar productos y crear pedidos con una cuenta
 que tenga permisos de pedidos. Caja, usuarios y ajustes del negocio siguen restringidos a la
@@ -113,6 +126,19 @@ Antes de publicar, reemplaza `DJANGO_SECRET_KEY` y desactiva `DJANGO_DEBUG`.
 Con `DJANGO_DEBUG=true`, el backend confía en `localhost:5173` y `127.0.0.1:5173` para el
 frontend Vite local; en producción define los orígenes CSRF de confianza explícitamente.
 
+Para cargar productos ficticios costarricenses con imágenes, empleados demo y 144 ventas
+históricas aisladas de pedidos, pagos e inventario, ejecuta desde `backend`:
+
+```powershell
+python manage.py seed_cr_demo --apply --include-sales
+```
+
+Las contraseñas de las cuentas demo se muestran una sola vez. Para cargar productos y ventas
+sin crear cuentas, agrega `--products-only`. Las ventas demo se muestran en Análisis solo al activar
+«Incluir ventas ficticias de evaluación».
+El menú público oculta productos desactivados y el plano nuevo incluye cuatro sillas de bar con QR.
+La paleta de negocio ofrece diez colores semánticos por modo, con vista previa en vivo.
+
 ## Flujos diseñados
 
 - El menú persistente incluye ocho productos iniciales. El negocio puede crear categorías,
@@ -165,11 +191,14 @@ frontend Vite local; en producción define los orígenes CSRF de confianza expl�
   inicia una sesión de mesa; solo personal autorizado puede cerrarla o abrir una nueva. Al cerrar,
   los pedidos dejan de aparecer en las vistas activas del panel y del cliente, y los teléfonos
   conectados no pueden enviar otros hasta la reapertura. Los pedidos y comprobantes se conservan
-  para consulta histórica; no se borran al cerrar una sesión.
+  para consulta histórica; no se borran al cerrar una sesión. El mismo navegador no puede abrir
+  otra mesa mientras su sesión siga activa; si se cierra, el cliente ve el mensaje final y puede
+  descargar el comprobante final cuando el pago quedó confirmado.
   Las sillas del bar permiten desactivar su QR individualmente. El menú público de la mesa no ofrece
   un botón de regreso al panel y bloquea el retroceso del navegador hacia la administración.
-- La topbar del panel ofrece un menú de áreas con iconos y descripciones, limitado a los permisos
-  de la cuenta. Su acabado de vidrio translúcido cambia a vidrio oscuro en el tema oscuro.
+- La navegación lateral agrupa el trabajo diario, caja y finanzas, catálogo, reportes y configuración;
+  la topbar también ofrece las áreas permitidas con iconos y descripciones. Ambas respetan los permisos
+  de la cuenta y la topbar cambia a vidrio oscuro en el tema oscuro.
 - Los datos del negocio y la contraseña de dashboard se guardan localmente en SQLite; el acceso
   al panel requiere contraseña, sesión protegida contra CSRF y bloqueo temporal por intentos.
 - El administrador puede crear, editar y desactivar cuentas del equipo, asignarles roles y
@@ -189,6 +218,10 @@ frontend Vite local; en producción define los orígenes CSRF de confianza expl�
 - El módulo de gastos incluye categorías iniciales editables desde el panel, registro de fecha,
   proveedor, referencia y método de pago, búsqueda, filtros por periodo y resumen por categoría.
   Es un registro operativo; no sustituye un sistema contable, nómina o inventario.
+- Análisis de productos registra el tiempo que cada dispositivo identificado pasa en la ficha
+  de un producto, relaciona esa consulta con pedidos totalmente pagados y muestra la conversión
+  por usuario. El menú público muestra reseñas; después del cierre de sesión, cada dispositivo
+  puede calificar con estrellas y comentar solo los productos de sus compras pagadas.
 
 El registro de pagos no procesa tarjetas ni se conecta con una terminal o proveedor de pagos.
 Los QR locales se habilitan automáticamente al iniciar en una Wi‑Fi privada. El acceso está

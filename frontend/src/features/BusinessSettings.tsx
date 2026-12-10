@@ -1,6 +1,8 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { Building2, Calculator, DollarSign, ImagePlus, LockKeyhole, LogOut, Printer, RefreshCw, Save, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import { dashboardRequest, dashboardUpload, fetchBusinessProfile, fetchCurrencySettings, type BusinessProfile, type CurrencySettings } from "../app/api";
+import { DEFAULT_THEME_PALETTE, normalizeThemePalette, type ThemePalette } from "../app/themePalette";
+import ThemePaletteSettings from "./ThemePaletteSettings";
 
 type Props = {
   csrfToken: string;
@@ -12,10 +14,11 @@ type Props = {
   onBusinessNameChange: (name: string) => void;
   onBusinessLogoChange: (logoUrl: string) => void;
   onPrintSettingsChange: (paperWidth: BusinessProfile["receiptPaperWidth"]) => void;
+  onThemePaletteChange: (palette: ThemePalette) => void;
   onLogout: () => void;
 };
 
-function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEditBusiness, onCurrencySettingsChange, onBusinessNameChange, onBusinessLogoChange, onPrintSettingsChange, onLogout }: Props) {
+function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEditBusiness, onCurrencySettingsChange, onBusinessNameChange, onBusinessLogoChange, onPrintSettingsChange, onThemePaletteChange, onLogout }: Props) {
   const [profile, setProfile] = useState<BusinessProfile>({
     name: "",
     cedulaJuridica: "",
@@ -30,6 +33,8 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     serviceChargeRate: 10,
     receiptPaperWidth: "80",
     receiptFooter: "",
+    themePalette: DEFAULT_THEME_PALETTE,
+    requireGuestOrderApproval: true,
   });
   const [loading, setLoading] = useState(true);
   const [savingBusiness, setSavingBusiness] = useState(false);
@@ -57,7 +62,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     let active = true;
     fetchBusinessProfile(csrfToken)
       .then((result) => {
-        if (active) setProfile(result);
+        if (active) setProfile({ ...result, themePalette: normalizeThemePalette(result.themePalette) });
       })
       .catch((requestError: unknown) => {
         if (active) setError(requestError instanceof Error ? requestError.message : "No se pudieron cargar los datos.");
@@ -99,6 +104,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
         taxRate: profile.taxRate,
         serviceChargeEnabled: profile.serviceChargeEnabled,
         serviceChargeRate: profile.serviceChargeRate,
+        requireGuestOrderApproval: profile.requireGuestOrderApproval,
         receiptPaperWidth: profile.receiptPaperWidth,
         receiptFooter: profile.receiptFooter,
       });
@@ -112,6 +118,13 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     } finally {
       setSavingBusiness(false);
     }
+  };
+
+  const persistThemePalette = async (themePalette: ThemePalette) => {
+    const saved = await dashboardRequest<BusinessProfile>("/api/business/", "PATCH", csrfToken, { themePalette });
+    const normalizedPalette = normalizeThemePalette(saved.themePalette);
+    setProfile((current) => ({ ...current, themePalette: normalizedPalette }));
+    onThemePaletteChange(normalizedPalette);
   };
 
   const uploadLogo = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -244,6 +257,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
         </section>
 
         <div className="settings-stack">
+          <ThemePaletteSettings value={profile.themePalette} disabled={!canEditBusiness} onSave={persistThemePalette} />
           <section className="settings-card">
             <div className="settings-card-heading"><span className="settings-card-icon network"><Printer size={18} /></span><div><h2>Impresión y comprobantes</h2><p>Configura el ancho de papel y el mensaje final. El sistema operativo permite seleccionar la impresora al imprimir.</p></div></div>
             <form className="settings-form" onSubmit={saveBusiness}>
@@ -252,6 +266,16 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
               {businessMessage && <div className="settings-success" role="status">{businessMessage}</div>}
               {canEditBusiness && <button className="button button-dark" type="submit" disabled={savingBusiness}><Save size={15} /> Guardar impresión</button>}
               {!canEditBusiness && <p className="network-tip">Necesitas permiso para modificar la configuración de impresión.</p>}
+            </form>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-heading"><span className="settings-card-icon security"><ShieldCheck size={18} /></span><div><h2>Seguridad de pedidos QR</h2><p>Controla la aprobación del acceso al menú y de los pedidos enviados desde los códigos QR.</p></div></div>
+            <form className="settings-form" onSubmit={saveBusiness}>
+              <label className="settings-charge-toggle"><input type="checkbox" checked={profile.requireGuestOrderApproval} disabled={!canEditBusiness} onChange={(event) => setProfile((current) => ({ ...current, requireGuestOrderApproval: event.target.checked }))} /><span><strong>Solicitar aprobación del mesero</strong><small>Con la opción activa, el cliente no verá el menú hasta que se apruebe su acceso; además, los pedidos QR quedarán pendientes de revisión en el plano.</small></span></label>
+              {businessMessage && <div className="settings-success" role="status">{businessMessage}</div>}
+              {canEditBusiness && <button className="button button-dark" type="submit" disabled={savingBusiness}><Save size={15} /> {savingBusiness ? "Guardando..." : "Guardar seguridad"}</button>}
+              {!canEditBusiness && <p className="network-tip">Necesitas permiso para modificar esta configuración.</p>}
             </form>
           </section>
 

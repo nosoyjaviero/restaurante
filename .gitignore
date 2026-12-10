@@ -14,10 +14,13 @@ node_modules/
 dist/
 frontend/dist/
 frontend/dist-generated/
+frontend/REC-*.pdf
 frontend/tsconfig.tsbuildinfo
 build/
 release/
 packaging/build/
+packaging/build-portable-*/
+packaging/spec-portable-*/
 packaging/dist/
 packaging/icons/
 packaging/*.spec

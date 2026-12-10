@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, CreditCard, Plus, QrCode, Search, ShoppingBag, UserCheck, Users, XCircle } from "lucide-react";
 import { useCurrency } from "../app/currency";
-import { getSeatOrderStatus, type FeeSettings, type GuestOrder, type OrderTarget, type RestaurantFloor, type MenuCategory, type MenuProduct } from "./models";
+import { getSeatOrderStatus, isPaidAndDeliveredOrder, type FeeSettings, type GuestOrder, type OrderTarget, type RestaurantFloor, type MenuCategory, type MenuProduct } from "./models";
 import OrderComposer from "./OrderComposer";
 import QrScanner from "./QrScanner";
 import PaymentRequestInbox from "./PaymentRequestInbox";
@@ -42,9 +42,13 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "delivered">("all");
+  const activeOrders = useMemo(
+    () => orders.filter((order) => !isPaidAndDeliveredOrder(order)),
+    [orders],
+  );
   const filteredOrders = useMemo(() => {
     const query = search.trim().toLocaleLowerCase("es");
-    return orders.filter((order) => {
+    return activeOrders.filter((order) => {
       const values = [order.id, order.customer, order.tableName, order.floorName ?? "", order.createdAt, ...order.items.map((item) => item.name)];
       const matchesSearch = !query || values.some((value) => value.toLocaleLowerCase("es").includes(query));
       const statuses = order.items.map((item) => item.status);
@@ -53,7 +57,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
         || (statusFilter === "delivered" && statuses.includes("delivered"));
       return matchesSearch && matchesStatus;
     });
-  }, [orders, search, statusFilter]);
+  }, [activeOrders, search, statusFilter]);
   const groupedOrders = useMemo(() => {
     const groups = new Map<string, GuestOrder[]>();
     for (const order of filteredOrders) {
@@ -212,7 +216,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
                       <button className="order-void-action" onClick={() => void reviewOrderItem(order, item.id, "reject", item.name)}><XCircle size={12} /> Rechazar</button>
                     </div>}
                     {canDeliver && approvalStatus === "approved" && item.fulfillment === "kitchen" && ["pending", "cooking"].includes(item.status) && <button className="delivery-confirm" onClick={() => onChangeStatus(order.id, item.id, "ready")}><Check size={12} /> Marcar listo</button>}
-                    {canDeliver && approvalStatus === "approved" && item.status !== "delivered" && (item.fulfillment === "waiter" || item.status === "ready") && <button className="delivery-confirm" onClick={() => onChangeStatus(order.id, item.id, "delivered")}><Check size={12} /> Entregar</button>}
+                    {canDeliver && approvalStatus === "approved" && ((item.fulfillment === "waiter" && item.status === "waiting") || (item.fulfillment === "kitchen" && (item.status === "ready" || item.status === "waiting"))) && <button className="delivery-confirm" onClick={() => onChangeStatus(order.id, item.id, "delivered")}><Check size={12} /> Entregar</button>}
                   </div>;
                 })}
               </section>)}
@@ -220,7 +224,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
             <footer><span><i /> {deliveredCount} de {itemCount} productos entregados · {formatMoney(outstanding)} pendiente</span><div>{canManage && <button onClick={() => openComposer(target)}><Plus size={13} /> Ordenar</button>}{canViewPayments && <button disabled={outstanding <= 0} onClick={() => onOpenPayments(target)}><CreditCard size={13} /> Cobrar</button>}{canManageSessions && hasOpenSession && <button onClick={() => void runOrderAction(() => onCloseSession(target))}><XCircle size={13} /> Cerrar sesión</button>}</div></footer>
           </article>;
         })}
-      </section> : <section className="payment-empty"><ShoppingBag size={28} /><h2>{orders.length ? "No encontramos pedidos" : "Aún no hay pedidos"}</h2><p>{orders.length ? "Cambia los filtros para ver más órdenes." : "Desde esta computadora puedes registrar pedidos en el panel."}</p>{canManage && !orders.length && <button className="button button-dark" onClick={() => openComposer(null)}><Plus size={15} /> Crear primer pedido</button>}</section>}
+      </section> : <section className="payment-empty"><ShoppingBag size={28} /><h2>{activeOrders.length ? "No encontramos pedidos" : orders.length ? "No hay pedidos activos" : "Aún no hay pedidos"}</h2><p>{activeOrders.length ? "Cambia los filtros para ver más órdenes." : orders.length ? "Los pedidos pagados y entregados se conservan en Historial." : "Desde esta computadora puedes registrar pedidos en el panel."}</p>{canManage && !orders.length && <button className="button button-dark" onClick={() => openComposer(null)}><Plus size={15} /> Crear primer pedido</button>}</section>}
       <p className="demo-notice">Los pedidos y sus estados se comparten mediante la base de datos del restaurante.</p>
       <OrderComposer open={composerOpen} floors={floors} categories={categories} products={products} pricing={pricing} initialTarget={composerTarget} requiresPassword={assistedOrder} lockTarget={assistedOrder} error={composerError} onClose={() => { setComposerOpen(false); setAssistedOrder(false); setScannedQrToken(""); }} onSubmit={createOrder} />
       {qrScannerOpen && <QrScanner title="Escanear QR de mesa" description="Lee el QR asignado a la mesa o silla del cliente." onScan={resolveScannedQr} onClose={() => setQrScannerOpen(false)} />}

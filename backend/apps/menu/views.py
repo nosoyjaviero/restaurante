@@ -1,16 +1,19 @@
 import json
+from decimal import ROUND_HALF_UP
 from datetime import date, time
 from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.http import JsonResponse
+from django.db import transaction
+from django.db.models import Avg, Sum
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_http_methods
 
 from apps.restaurants.models import BusinessProfile
 
-from .models import MenuCategory, MenuProduct, MenuProductImage, ProductDiscount
+from .models import Ingredient, InventoryMovement, MenuCategory, MenuProduct, MenuProductImage, ProductDiscount, ProductIngredient, ProductReview
 from .pricing import discount_is_active, effective_price
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -21,6 +24,13 @@ IMAGE_SIGNATURES = {
     "jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
     "gif": lambda data: data.startswith((b"GIF87a", b"GIF89a")),
     "webp": lambda data: len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP",
+}
+UNIT_CONVERSIONS = {
+    "g": ("g", Decimal("1")),
+    "kg": ("g", Decimal("1000")),
+    "ml": ("ml", Decimal("1")),
+    "l": ("ml", Decimal("1000")),
+    "unit": ("unit", Decimal("1")),
 }
 
 
@@ -52,7 +62,16 @@ def _discount_json(product, discount, now=None):
     }
 
 
-def _product_json(product, now=None):
+def _stock_balances(ingredient_ids):
+    return {
+        row["ingredient_id"]: row["balance"] or Decimal("0")
+        for row in InventoryMovement.objects.filter(ingredient_id__in=ingredient_ids)
+        .values("ingredient_id")
+        .annotate(balance=Sum("quantity_change"))
+    }
+
+
+def _product_json(product, now=None, include_inventory=False, balances=None):
     try:
         discount = product.discount_schedule
     except ProductDiscount.DoesNotExist:
@@ -62,7 +81,7 @@ def _product_json(product, now=None):
     if product.image:
         image_urls.append(product.image.url)
     image_urls.extend(image.image.url for image in product.gallery_images.all())
-    return {
+    result = {
         "id": str(product.pk),
         "name": product.name,
         "categoryId": str(product.category_id),
@@ -76,6 +95,33 @@ def _product_json(product, now=None):
         "fulfillment": product.fulfillment,
         "discount": _discount_json(product, discount, now),
     }
+    if include_inventory:
+        recipe_lines = list(product.recipe_lines.select_related("ingredient"))
+        ingredient_ids = [line.ingredient_id for line in recipe_lines]
+        stock = balances if balances is not None else _stock_balances(ingredient_ids)
+        servings = []
+        recipe = []
+        ingredient_cost = Decimal("0")
+        for line in recipe_lines:
+            ingredient = line.ingredient
+            available_quantity = stock.get(ingredient.pk, Decimal("0"))
+            ingredient_cost += line.quantity_per_item * ingredient.average_unit_cost
+            servings.append(int(available_quantity // line.quantity_per_item))
+            recipe.append({
+                "ingredientId": str(ingredient.pk),
+                "name": ingredient.name,
+                "quantity": float(line.quantity_per_item),
+                "unit": ingredient.base_unit,
+                "stock": float(available_quantity),
+                "unitCost": float(ingredient.average_unit_cost),
+                "lineCost": float(line.quantity_per_item * ingredient.average_unit_cost),
+            })
+        result.update({
+            "recipe": recipe,
+            "ingredientCost": float(ingredient_cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "availableServings": min(servings) if servings else None,
+        })
+    return result
 
 
 def _category_json(category):
@@ -188,6 +234,70 @@ def _validate_product(payload, partial=False):
     return values
 
 
+def _validated_recipe(payload):
+    raw_recipe = payload.get("recipe", [])
+    if isinstance(raw_recipe, str):
+        try:
+            raw_recipe = json.loads(raw_recipe)
+        except (json.JSONDecodeError, TypeError):
+            raise ValueError("La receta no tiene un formato válido.") from None
+    if not isinstance(raw_recipe, list) or len(raw_recipe) > 50:
+        raise ValueError("La receta debe contener hasta 50 insumos.")
+    parsed = []
+    seen = set()
+    for row in raw_recipe:
+        if not isinstance(row, dict) or set(row) != {"ingredientId", "quantity"}:
+            raise ValueError("Uno de los insumos de la receta no es válido.")
+        try:
+            ingredient_id = int(row["ingredientId"])
+            quantity = Decimal(str(row["quantity"]))
+        except (TypeError, ValueError, InvalidOperation):
+            raise ValueError("Revisa el insumo y la cantidad por platillo.") from None
+        if ingredient_id in seen:
+            raise ValueError("No repitas un insumo en la receta.")
+        if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("99999999999"):
+            raise ValueError("La cantidad de cada insumo debe ser mayor que cero.")
+        seen.add(ingredient_id)
+        quantity = quantity.quantize(Decimal("0.001"))
+        if quantity <= 0:
+            raise ValueError("La cantidad de cada insumo es demasiado pequeña.")
+        parsed.append((ingredient_id, quantity))
+    ingredients = {
+        item.pk: item
+        for item in Ingredient.objects.filter(pk__in=seen)
+    }
+    if len(ingredients) != len(seen):
+        raise ValueError("Uno de los insumos seleccionados ya no existe.")
+    return [(ingredients[ingredient_id], quantity) for ingredient_id, quantity in parsed]
+
+
+def _save_recipe(product, recipe):
+    ProductIngredient.objects.filter(product=product).delete()
+    ProductIngredient.objects.bulk_create([
+        ProductIngredient(product=product, ingredient=ingredient, quantity_per_item=quantity)
+        for ingredient, quantity in recipe
+    ])
+
+
+def _inventory_allowed(request, manage=False):
+    return _permitted(request, "manage_inventory") if manage else (
+        _permitted(request, "view_inventory") or _permitted(request, "manage_inventory")
+    )
+
+
+def _ingredient_json(ingredient, stock):
+    return {
+        "id": str(ingredient.pk),
+        "name": ingredient.name,
+        "baseUnit": ingredient.base_unit,
+        "stock": float(stock),
+        "lowStockThreshold": float(ingredient.low_stock_threshold),
+        "averageUnitCost": float(ingredient.average_unit_cost),
+        "stockCost": float((stock * ingredient.average_unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "isLowStock": stock <= ingredient.low_stock_threshold,
+    }
+
+
 def _validate_discount(payload):
     expected = {
         "kind", "value", "reason", "startsOn", "endsOn", "startsAt", "endsAt",
@@ -255,17 +365,53 @@ def menu_catalog(request):
     ):
         status = 401 if not request.user.is_authenticated else 403
         return JsonResponse({"error": "No tienes permiso para ver el catálogo de gestión."}, status=status)
-    products = MenuProduct.objects.select_related("category", "discount_schedule").prefetch_related("gallery_images").all()
+    include_inventory = dashboard and _inventory_allowed(request)
+    product_query = MenuProduct.objects.select_related("category", "discount_schedule") \
+        .prefetch_related("gallery_images", "recipe_lines__ingredient")
+    if not dashboard:
+        product_query = product_query.filter(available=True)
+    products = list(product_query.all())
+    ingredient_ids = {
+        line.ingredient_id
+        for product in products
+        for line in (product.recipe_lines.all() if include_inventory else [])
+    }
+    balances = _stock_balances(ingredient_ids) if ingredient_ids else {}
     profile = BusinessProfile.get_current()
     return JsonResponse({
         "categories": [_category_json(category) for category in MenuCategory.objects.all()],
-        "products": [_product_json(product) for product in products],
+        "products": [
+            _product_json(product, include_inventory=include_inventory, balances=balances)
+            for product in products
+        ],
         "pricing": {
             "taxEnabled": profile.tax_enabled,
             "taxRate": float(profile.tax_rate),
             "serviceChargeEnabled": profile.service_charge_enabled,
             "serviceChargeRate": float(profile.service_charge_rate),
         },
+    })
+
+
+@require_http_methods(["GET"])
+@csrf_protect
+def product_reviews(request, product_id):
+    product = MenuProduct.objects.filter(pk=product_id).first()
+    if product is None:
+        return JsonResponse({"error": "El producto solicitado ya no existe."}, status=404)
+    reviews = ProductReview.objects.filter(product=product)
+    summary = reviews.aggregate(average=Avg("rating"))
+    return JsonResponse({
+        "averageRating": round(float(summary["average"] or 0), 1),
+        "reviewCount": reviews.count(),
+        "reviews": [
+            {
+                "rating": review.rating,
+                "comment": review.comment,
+                "createdAt": review.created_at.isoformat(),
+            }
+            for review in reviews[:30]
+        ],
     })
 
 
@@ -296,20 +442,28 @@ def create_product(request):
         return JsonResponse({"error": "La solicitud del producto supera el tamaño permitido."}, status=413)
     try:
         payload = _read_payload(request)
+        if "recipe" in payload and not _inventory_allowed(request, manage=True):
+            return JsonResponse({"error": "No tienes permiso para administrar las recetas y los insumos."}, status=403)
         values = _validate_product(payload)
+        recipe = _validated_recipe(payload)
         image = _validate_image(request.FILES.get("image"))
         images = _validate_images(request.FILES.getlist("images"))
         if image and len(images) >= MAX_PRODUCT_IMAGE_COUNT:
             raise ValueError(f"Puedes cargar hasta {MAX_PRODUCT_IMAGE_COUNT} imágenes por producto.")
     except ValueError as error:
         return JsonResponse({"error": str(error)}, status=400)
-    product = MenuProduct(**values)
-    if image:
-        product.image.save(image.name, image, save=False)
-    product.save()
-    for upload in images:
-        MenuProductImage.objects.create(product=product, image=upload)
-    return JsonResponse({"product": _product_json(product)}, status=201)
+    with transaction.atomic():
+        product = MenuProduct(**values)
+        if image:
+            product.image.save(image.name, image, save=False)
+        product.save()
+        _save_recipe(product, recipe)
+        for upload in images:
+            MenuProductImage.objects.create(product=product, image=upload)
+    product = MenuProduct.objects.select_related("category", "discount_schedule").prefetch_related(
+        "gallery_images", "recipe_lines__ingredient",
+    ).get(pk=product.pk)
+    return JsonResponse({"product": _product_json(product, include_inventory=_inventory_allowed(request))}, status=201)
 
 
 @require_http_methods(["PATCH", "POST", "DELETE"])
@@ -330,7 +484,10 @@ def product_detail(request, product_id):
         return JsonResponse({"error": "La solicitud del producto supera el tamaño permitido."}, status=413)
     try:
         payload = _read_payload(request)
+        if "recipe" in payload and not _inventory_allowed(request, manage=True):
+            return JsonResponse({"error": "No tienes permiso para administrar las recetas y los insumos."}, status=403)
         values = _validate_product(payload, partial=True)
+        recipe = _validated_recipe(payload) if "recipe" in payload else None
         image = _validate_image(request.FILES.get("image"))
         images = _validate_images(request.FILES.getlist("images"))
         remove_images = _remove_images(payload)
@@ -341,21 +498,27 @@ def product_detail(request, product_id):
     except ValueError as error:
         return JsonResponse({"error": str(error)}, status=400)
     previous_image = product.image.name if product.image else ""
-    for field, value in values.items():
-        setattr(product, field, value)
-    if remove_images:
-        _delete_product_images(product, remove_primary=True)
-    elif _remove_image(payload) and product.image:
-        product.image.delete(save=False)
-        product.image = ""
-    if image:
-        product.image.save(image.name, image, save=False)
-    product.save()
-    for upload in images:
-        MenuProductImage.objects.create(product=product, image=upload)
+    with transaction.atomic():
+        for field, value in values.items():
+            setattr(product, field, value)
+        if remove_images:
+            _delete_product_images(product, remove_primary=True)
+        elif _remove_image(payload) and product.image:
+            product.image.delete(save=False)
+            product.image = ""
+        if image:
+            product.image.save(image.name, image, save=False)
+        product.save()
+        if recipe is not None:
+            _save_recipe(product, recipe)
+        for upload in images:
+            MenuProductImage.objects.create(product=product, image=upload)
     if previous_image and (image or remove_primary):
         default_storage.delete(previous_image)
-    return JsonResponse({"product": _product_json(product)})
+    product = MenuProduct.objects.select_related("category", "discount_schedule").prefetch_related(
+        "gallery_images", "recipe_lines__ingredient",
+    ).get(pk=product.pk)
+    return JsonResponse({"product": _product_json(product, include_inventory=_inventory_allowed(request))})
 
 
 @require_http_methods(["PATCH", "DELETE"])
@@ -389,3 +552,136 @@ def product_discount(request, product_id):
     discount.save()
     product.refresh_from_db()
     return JsonResponse({"product": _product_json(product)})
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def inventory(request):
+    if not _inventory_allowed(request, manage=request.method == "POST"):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para consultar o administrar el inventario."}, status=status)
+    if request.method == "GET":
+        ingredients = list(Ingredient.objects.all())
+        balances = _stock_balances([item.pk for item in ingredients])
+        movements = InventoryMovement.objects.select_related("ingredient")[:100]
+        return JsonResponse({
+            "ingredients": [_ingredient_json(item, balances.get(item.pk, Decimal("0"))) for item in ingredients],
+            "movements": [{
+                "id": item.pk,
+                "ingredient": item.ingredient.name,
+                "kind": item.kind,
+                "quantityChange": float(item.quantity_change),
+                "unit": item.ingredient.base_unit,
+                "totalCost": float(item.total_cost),
+                "note": item.note,
+                "createdAt": item.created_at.isoformat(),
+            } for item in movements],
+        })
+    try:
+        payload = _read_payload(request)
+        name = payload.get("name")
+        base_unit = payload.get("baseUnit")
+        threshold = Decimal(str(payload.get("lowStockThreshold", "0")))
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise ValueError("Escribe un nombre de insumo válido.")
+        if base_unit not in Ingredient.BaseUnit.values:
+            raise ValueError("Selecciona una unidad base válida: gramos, mililitros o unidades.")
+        if not threshold.is_finite() or threshold < 0 or threshold > Decimal("99999999999"):
+            raise ValueError("El mínimo de inventario no es válido.")
+        ingredient = Ingredient.objects.create(
+            name=name.strip(),
+            base_unit=base_unit,
+            low_stock_threshold=threshold.quantize(Decimal("0.001")),
+        )
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    except IntegrityError:
+        return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
+    return JsonResponse({"ingredient": _ingredient_json(ingredient, Decimal("0"))}, status=201)
+
+
+@require_http_methods(["PATCH"])
+@csrf_protect
+def inventory_ingredient_detail(request, ingredient_id):
+    if not _inventory_allowed(request, manage=True):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para administrar el inventario."}, status=status)
+    try:
+        ingredient = Ingredient.objects.get(pk=ingredient_id)
+        payload = _read_payload(request)
+        name = payload.get("name", ingredient.name)
+        threshold = Decimal(str(payload.get("lowStockThreshold", ingredient.low_stock_threshold)))
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise ValueError("Escribe un nombre de insumo válido.")
+        if not threshold.is_finite() or threshold < 0 or threshold > Decimal("99999999999"):
+            raise ValueError("El mínimo de inventario no es válido.")
+        ingredient.name = name.strip()
+        ingredient.low_stock_threshold = threshold.quantize(Decimal("0.001"))
+        ingredient.save(update_fields=["name", "low_stock_threshold", "updated_at"])
+    except Ingredient.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el insumo."}, status=404)
+    except (ValueError, InvalidOperation, TypeError) as error:
+        return JsonResponse({"error": str(error) or "El mínimo de inventario no es válido."}, status=400)
+    except IntegrityError:
+        return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
+    balance = _stock_balances([ingredient.pk]).get(ingredient.pk, Decimal("0"))
+    return JsonResponse({"ingredient": _ingredient_json(ingredient, balance)})
+
+
+@require_http_methods(["POST"])
+@csrf_protect
+def inventory_purchase(request, ingredient_id):
+    if not _inventory_allowed(request, manage=True):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para registrar compras de inventario."}, status=status)
+    try:
+        payload = _read_payload(request)
+        with transaction.atomic():
+            ingredient = Ingredient.objects.select_for_update().get(pk=ingredient_id)
+            quantity = Decimal(str(payload.get("quantity")))
+            total_cost = Decimal(str(payload.get("totalCost")))
+            unit = payload.get("unit", ingredient.base_unit)
+            note = payload.get("note", "")
+            if not isinstance(note, str) or len(note.strip()) > 240:
+                raise ValueError("La nota de la compra no puede superar 240 caracteres.")
+            if unit not in UNIT_CONVERSIONS or UNIT_CONVERSIONS[unit][0] != ingredient.base_unit:
+                raise ValueError("La unidad de compra no coincide con la unidad del insumo.")
+            if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("99999999999"):
+                raise ValueError("La cantidad comprada debe ser mayor que cero.")
+            if not total_cost.is_finite() or total_cost < 0 or total_cost > Decimal("999999999999"):
+                raise ValueError("El costo total de la compra no es válido.")
+            base_quantity = (quantity * UNIT_CONVERSIONS[unit][1]).quantize(Decimal("0.001"))
+            if base_quantity <= 0 or base_quantity > Decimal("99999999999.999"):
+                raise ValueError("La cantidad comprada está fuera del rango permitido.")
+            current_stock = _stock_balances([ingredient.pk]).get(ingredient.pk, Decimal("0"))
+            total_value = current_stock * ingredient.average_unit_cost + total_cost
+            average_unit_cost = (total_value / (current_stock + base_quantity)).quantize(Decimal("0.000001"))
+            if average_unit_cost > Decimal("99999999.999999"):
+                raise ValueError("El costo unitario de la compra supera el límite permitido.")
+            ingredient.average_unit_cost = average_unit_cost
+            ingredient.save(update_fields=["average_unit_cost", "updated_at"])
+            movement = InventoryMovement.objects.create(
+                ingredient=ingredient,
+                kind=InventoryMovement.Kind.PURCHASE,
+                quantity_change=base_quantity,
+                total_cost=total_cost.quantize(Decimal("0.01")),
+                note=note.strip(),
+            )
+            stock = current_stock + base_quantity
+    except Ingredient.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el insumo."}, status=404)
+    except (ValueError, InvalidOperation, TypeError) as error:
+        return JsonResponse({"error": str(error) or "Los datos de compra no son válidos."}, status=400)
+    return JsonResponse({
+        "ingredient": _ingredient_json(ingredient, stock),
+        "movement": {
+            "id": movement.pk,
+            "ingredient": ingredient.name,
+            "kind": movement.kind,
+            "quantityChange": float(movement.quantity_change),
+            "unit": ingredient.base_unit,
+            "totalCost": float(movement.total_cost),
+            "note": movement.note,
+            "createdAt": movement.created_at.isoformat(),
+        },
+    }, status=201)

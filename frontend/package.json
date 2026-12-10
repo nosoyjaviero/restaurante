@@ -10,6 +10,8 @@
   },
   "dependencies": {
     "@zxing/browser": "^0.2.1",
+    "canvg": "^4.0.3",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.468.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
