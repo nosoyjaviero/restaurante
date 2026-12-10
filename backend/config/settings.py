@@ -17,6 +17,7 @@ if not SECRET_KEY:
     raise ImproperlyConfigured("Configura DJANGO_SECRET_KEY en el entorno o en backend/.env.")
 
 DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
+OPENROUTESERVICE_API_KEY = os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
 ALLOWED_HOSTS = os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 CSRF_TRUSTED_ORIGINS = [
     origin for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",") if origin
@@ -52,6 +53,7 @@ INSTALLED_APPS = [
     "apps.floorplan",
     "apps.menu",
     "apps.orders",
+    "apps.delivery",
     "apps.expenses",
 ]
 
@@ -94,7 +96,7 @@ DATABASES = {
 }
 
 LANGUAGE_CODE = "es"
-TIME_ZONE = "America/Mexico_City"
+TIME_ZONE = "America/Costa_Rica"
 USE_I18N = True
 USE_TZ = True
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Minus, Plus, Search, ShoppingBag, X } from "lucide-react";
 import { useCurrency } from "../app/currency";
-import type { CartLine, FeeSettings, MenuCategory, MenuProduct, OrderTarget, RestaurantFloor } from "./models";
+import { isProductOrderable, type CartLine, type FeeSettings, type MenuCategory, type MenuProduct, type OrderTarget, type RestaurantFloor } from "./models";
 
 type Props = {
   open: boolean;
@@ -43,7 +43,7 @@ function OrderComposer({ open, floors, categories, products, pricing, initialTar
     });
   }, [categories, products, search]);
   const cart = Object.entries(quantities).filter(([, quantity]) => quantity > 0);
-  const cartHasUnavailable = cart.some(([productId]) => !products.find((product) => product.id === productId)?.available);
+  const cartHasUnavailable = cart.some(([productId]) => !isProductOrderable(products.find((product) => product.id === productId)));
   const subtotal = cart.reduce((sum, [productId, quantity]) => sum + (products.find((product) => product.id === productId)?.price ?? 0) * quantity, 0);
   const taxAmount = pricing.taxEnabled ? Math.round((subtotal * pricing.taxRate / 100 + Number.EPSILON) * 100) / 100 : 0;
   const serviceChargeAmount = pricing.serviceChargeEnabled
@@ -105,7 +105,10 @@ function OrderComposer({ open, floors, categories, products, pricing, initialTar
       </div>
       <div className="composer-products"><div className="composer-products-heading"><strong>Productos del menú</strong><span>{cart.reduce((sum, [, quantity]) => sum + quantity, 0)} en el pedido</span></div>
         <label className="composer-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por producto o categoría…" aria-label="Buscar productos para el pedido" /></label>
-        {menuProducts.length ? menuProducts.map((product) => <div className={`composer-product ${product.available ? "" : "composer-product-off"}`} key={product.id}><span className="composer-product-image">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : product.emoji}</span><div><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}</small><b>{formatMoney(product.price)}{product.discount?.currentlyActive && <del>{formatMoney(product.basePrice ?? product.price)}</del>}</b>{!product.available && <small className="unavailable-note">No disponible</small>}</div><div className="stepper"><button type="button" aria-label={`Quitar ${product.name}`} disabled={!quantities[product.id]} onClick={() => updateQuantity(product.id, -1)}><Minus size={13} /></button><strong>{quantities[product.id] ?? 0}</strong><button type="button" aria-label={`Agregar ${product.name}`} disabled={!product.available} onClick={() => updateQuantity(product.id, 1)}><Plus size={13} /></button></div></div>) : <p className="floor-empty-state">No hay productos en el menú.</p>}
+        {menuProducts.length ? menuProducts.map((product) => {
+          const orderable = isProductOrderable(product);
+          return <div className={`composer-product ${orderable ? "" : "composer-product-off"}`} key={product.id}><span className="composer-product-image">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : product.emoji}</span><div><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}</small><b>{formatMoney(product.price)}{product.discount?.currentlyActive && <del>{formatMoney(product.basePrice ?? product.price)}</del>}</b>{!orderable && <small className="unavailable-note">{product.dailyRemaining === 0 ? "Agotado hoy" : "No disponible"}</small>}</div><div className="stepper"><button type="button" aria-label={`Quitar ${product.name}`} disabled={!quantities[product.id]} onClick={() => updateQuantity(product.id, -1)}><Minus size={13} /></button><strong>{quantities[product.id] ?? 0}</strong><button type="button" aria-label={`Agregar ${product.name}`} disabled={!orderable} onClick={() => updateQuantity(product.id, 1)}><Plus size={13} /></button></div></div>;
+        }) : <p className="floor-empty-state">No hay productos en el menú.</p>}
       </div>
       {(pricing.taxEnabled || pricing.serviceChargeEnabled) && <div className="composer-pricing-breakdown">
         <span>Subtotal <b>{formatMoney(subtotal)}</b></span>

@@ -14,13 +14,13 @@ from PIL import Image, UnidentifiedImageError
 from django.conf import settings
 from django.core import signing
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_GET, require_http_methods
 
-from apps.menu.models import DemoSale, Ingredient, InventoryMovement, MenuProduct, ProductDiscount, ProductReview, ProductView
+from apps.menu.models import DailyProductStock, DemoSale, Ingredient, InventoryMovement, MenuProduct, ProductDiscount, ProductReview, ProductView
 from apps.menu.pricing import effective_price
 from apps.floorplan.models import FloorPlanConfiguration
 from apps.restaurants.models import BusinessProfile
@@ -642,6 +642,99 @@ def _resolve_orderable(floor_id, table_id):
     raise ValueError("El piso o la mesa seleccionados ya no existen.")
 
 
+def _reserve_daily_product_stock(product, quantity, business_date):
+    existing_quantity = OrderItem.objects.filter(
+        product=product,
+        order__created_at__date=business_date,
+        order__is_voided=False,
+    ).exclude(
+        approval_status=OrderItem.ApprovalStatus.REJECTED,
+    ).aggregate(total=Sum("quantity"))["total"] or 0
+    stock, _created = DailyProductStock.objects.get_or_create(
+        product=product,
+        business_date=business_date,
+        defaults={"reserved_quantity": existing_quantity},
+    )
+    stock_query = DailyProductStock.objects.filter(pk=stock.pk)
+    if product.daily_limit is None:
+        updated = stock_query.update(reserved_quantity=F("reserved_quantity") + quantity)
+    else:
+        updated = stock_query.filter(
+            reserved_quantity__lte=product.daily_limit - quantity,
+        ).update(reserved_quantity=F("reserved_quantity") + quantity)
+    if updated != 1:
+        if product.daily_limit is None:
+            raise RuntimeError("No se pudo actualizar la disponibilidad diaria del producto.")
+        stock.refresh_from_db()
+        remaining = max(0, product.daily_limit - stock.reserved_quantity)
+        raise ValueError(
+            f"{product.name} no tiene suficientes unidades para hoy. Quedan {remaining}; "
+            "actualiza el menú antes de continuar."
+        )
+
+
+def _release_daily_product_stock(item):
+    if not item.daily_stock_reserved:
+        return
+    if item.product_id and item.daily_stock_date and item.daily_stock_quantity:
+        updated = DailyProductStock.objects.filter(
+            product_id=item.product_id,
+            business_date=item.daily_stock_date,
+            reserved_quantity__gte=item.daily_stock_quantity,
+        ).update(
+            reserved_quantity=F("reserved_quantity") - item.daily_stock_quantity,
+        )
+        if updated != 1:
+            raise RuntimeError("No se pudo devolver la cantidad diaria reservada del producto.")
+    item.daily_stock_reserved = False
+    item.save(update_fields=["daily_stock_reserved"])
+
+
+def _resize_daily_product_stock_reservation(item, new_quantity):
+    if not item.daily_stock_reserved or not item.daily_stock_date:
+        return
+    quantity_change = new_quantity - item.daily_stock_quantity
+    if not quantity_change:
+        return
+    if item.product_id is None:
+        item.daily_stock_reserved = False
+        item.save(update_fields=["daily_stock_reserved"])
+        return
+    stock_query = DailyProductStock.objects.filter(
+        product_id=item.product_id,
+        business_date=item.daily_stock_date,
+    )
+    if quantity_change > 0:
+        product = item.product
+        if product.daily_limit is not None and item.daily_stock_date == timezone.localdate():
+            updated = stock_query.filter(
+                reserved_quantity__lte=product.daily_limit - quantity_change,
+            ).update(reserved_quantity=F("reserved_quantity") + quantity_change)
+            if updated != 1:
+                stock = DailyProductStock.objects.get(
+                    product_id=item.product_id,
+                    business_date=item.daily_stock_date,
+                )
+                remaining = max(0, product.daily_limit - stock.reserved_quantity)
+                raise ValueError(
+                    f"{product.name} no tiene suficientes unidades para hoy. Quedan {remaining}."
+                )
+        else:
+            updated = stock_query.update(reserved_quantity=F("reserved_quantity") + quantity_change)
+            if updated != 1:
+                raise RuntimeError("No se pudo ajustar la cantidad diaria reservada del producto.")
+    else:
+        updated = stock_query.filter(
+            reserved_quantity__gte=-quantity_change,
+        ).update(
+            reserved_quantity=F("reserved_quantity") + quantity_change,
+        )
+        if updated != 1:
+            raise RuntimeError("No se pudo ajustar la cantidad diaria reservada del producto.")
+    item.daily_stock_quantity = new_quantity
+    item.save(update_fields=["daily_stock_quantity"])
+
+
 def _create_order(
     payload,
     session=None,
@@ -707,17 +800,20 @@ def _create_order(
                     status=TableSession.Status.OPEN,
                 ).first()
     profile = BusinessProfile.get_current()
-    products = {
-        product.pk: product
-        for product in MenuProduct.objects.select_related("discount_schedule")
-        .prefetch_related("recipe_lines__ingredient").filter(
-            pk__in=quantities,
-            available=True,
-        )
-    }
-    if len(products) != len(quantities):
-        raise ValueError("Un producto ya no está disponible. Actualiza el menú e inténtalo de nuevo.")
     with transaction.atomic():
+        products = {
+            product.pk: product
+            for product in MenuProduct.objects.select_for_update()
+            .select_related("discount_schedule")
+            .prefetch_related("recipe_lines__ingredient")
+            .filter(pk__in=quantities, available=True)
+            .order_by("pk")
+        }
+        if len(products) != len(quantities):
+            raise ValueError("Un producto ya no está disponible. Actualiza el menú e inténtalo de nuevo.")
+        business_date = timezone.localdate()
+        for product_id, quantity in sorted(quantities.items()):
+            _reserve_daily_product_stock(products[product_id], quantity, business_date)
         order = Order.objects.create(
             floor_id=floor_id.strip(),
             floor_name=floor_name,
@@ -747,6 +843,9 @@ def _create_order(
             items.append(OrderItem(
                 order=order,
                 product=product,
+                daily_stock_date=business_date,
+                daily_stock_quantity=quantities[product_id],
+                daily_stock_reserved=True,
                 name=product.name,
                 quantity=quantities[product_id],
                 unit_price=unit_price,
@@ -1043,6 +1142,7 @@ def order_action(request, order_id):
                         return JsonResponse({
                             "error": "Este pedido tiene una solicitud de pago pendiente. Revísala antes de rechazar el producto.",
                         }, status=409)
+                    _release_daily_product_stock(item)
                 before_data = _order_audit_snapshot(order)
                 item.approval_status = (
                     OrderItem.ApprovalStatus.APPROVED
@@ -1116,6 +1216,8 @@ def order_action(request, order_id):
                     return JsonResponse({
                         "error": "Este pedido tiene una solicitud de pago pendiente. Revísala antes de anularlo.",
                     }, status=409)
+                for item in OrderItem.objects.select_for_update().filter(order=order):
+                    _release_daily_product_stock(item)
                 before_data = _order_audit_snapshot(order)
                 order.is_voided = True
                 order.voided_at = timezone.now()
@@ -1357,6 +1459,8 @@ def order_history_detail(request, order_id):
             if request.method == "DELETE":
                 if set(payload) != {"reason"}:
                     return JsonResponse({"error": "La solicitud contiene campos no permitidos."}, status=400)
+                for item in OrderItem.objects.select_for_update().filter(order=order):
+                    _release_daily_product_stock(item)
                 order.is_voided = True
                 order.voided_at = timezone.now()
                 order.voided_by = request.user
@@ -1400,12 +1504,16 @@ def order_history_detail(request, order_id):
                             return JsonResponse({"error": "El precio unitario no es válido."}, status=400)
                         if not unit_price.is_finite() or not Decimal("0") <= unit_price <= Decimal("99999999.99"):
                             return JsonResponse({"error": "El precio unitario está fuera del rango permitido."}, status=400)
+                        _resize_daily_product_stock_reservation(item, quantity)
                         item.name = name.strip()
                         item.quantity = quantity
                         item.unit_price = unit_price.quantize(Decimal("0.01"))
                         item.original_unit_price = item.unit_price
                         item.discount_amount = Decimal("0.00")
                         updates.append(item)
+                    for item_id, item in existing.items():
+                        if item_id not in seen:
+                            _release_daily_product_stock(item)
                     order.items.exclude(pk__in=[item.pk for item in updates]).delete()
                     OrderItem.objects.bulk_update(
                         updates,
@@ -1429,6 +1537,8 @@ def order_history_detail(request, order_id):
             )
     except Order.DoesNotExist:
         return JsonResponse({"error": "No se encontró el pedido."}, status=404)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
     if request.method == "DELETE":
         return JsonResponse({"voided": True, "orderId": str(order.pk)})
     return JsonResponse({

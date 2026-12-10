@@ -196,6 +196,9 @@ class OrderItem(models.Model):
 
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
     product = models.ForeignKey("menu.MenuProduct", on_delete=models.SET_NULL, null=True, blank=True)
+    daily_stock_date = models.DateField(null=True, blank=True)
+    daily_stock_quantity = models.PositiveIntegerField(default=0)
+    daily_stock_reserved = models.BooleanField(default=False)
     name = models.CharField(max_length=120)
     quantity = models.PositiveSmallIntegerField(validators=[MinValueValidator(1)])
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)

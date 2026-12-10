@@ -96,6 +96,8 @@
 :root[data-theme="dark"] .category-tabs button,
 :root[data-theme="dark"] .product-form-fields input,
 :root[data-theme="dark"] .product-form-fields select,
+:root[data-theme="dark"] .product-daily-limit-field small,
+:root[data-theme="dark"] .product-daily-stock-summary,
 :root[data-theme="dark"] .category-create-form input,
 :root[data-theme="dark"] .guest-search,
 :root[data-theme="dark"] .guest-category-tabs button,

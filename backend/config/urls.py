@@ -48,6 +48,7 @@ urlpatterns = [
     path("api/floorplan/tables/", floor_plan_tables, name="floor-plan-tables"),
     path("api/menu/", include("apps.menu.urls")),
     path("api/orders/", include("apps.orders.urls")),
+    path("api/delivery/", include("apps.delivery.urls")),
     path("api/expenses/", include("apps.expenses.urls")),
     path("api/staff/", staff_access, name="staff-access"),
     path("api/staff/users/", create_staff_user, name="staff-user-create"),
@@ -61,6 +62,10 @@ urlpatterns = [
     path("waiter/", frontend_index, name="waiter-app"),
     path("kitchen", frontend_index, name="kitchen-app-index"),
     path("kitchen/", frontend_index, name="kitchen-app"),
+    path("tienda", frontend_index, name="delivery-store-index"),
+    path("tienda/", frontend_index, name="delivery-store"),
+    path("repartidor", frontend_index, name="delivery-driver-index"),
+    path("repartidor/", frontend_index, name="delivery-driver"),
     re_path(
         r"^(?P<asset_path>assets/.+|icons/.+|manifest\.webmanifest|sw\.js)$",
         frontend_asset,

@@ -21,6 +21,7 @@ type ProductInput = {
   description: string;
   categoryId: string;
   price: number;
+  dailyLimit: number | null;
   emoji: string;
   fulfillment: "kitchen" | "waiter";
   recipe?: { ingredientId: string; quantity: number }[];
@@ -75,6 +76,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
   const [productName, setProductName] = useState("");
   const [productDescription, setProductDescription] = useState("");
   const [productPrice, setProductPrice] = useState("");
+  const [productDailyLimit, setProductDailyLimit] = useState("");
   const [productCategory, setProductCategory] = useState(categories[0]?.id ?? "");
   const [productEmoji, setProductEmoji] = useState("🍽️");
   const [productFulfillment, setProductFulfillment] = useState<"kitchen" | "waiter">("kitchen");
@@ -136,6 +138,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
     setProductName("");
     setProductDescription("");
     setProductPrice("");
+    setProductDailyLimit("");
     setProductEmoji("🍽️");
     setProductFulfillment("kitchen");
     setRecipe([]);
@@ -149,6 +152,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
     setProductName(product.name);
     setProductDescription(product.description);
     setProductPrice((product.basePrice ?? product.price).toFixed(2));
+    setProductDailyLimit(product.dailyLimit == null ? "" : String(product.dailyLimit));
     setProductCategory(product.categoryId);
     setProductEmoji(product.emoji);
     setProductFulfillment(product.fulfillment ?? "kitchen");
@@ -166,6 +170,11 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
     event.preventDefault();
     const price = Number(productPrice);
     if (!productName.trim() || !productCategory || !Number.isFinite(price) || price <= 0) return;
+    const dailyLimit = productDailyLimit.trim() === "" ? null : Number(productDailyLimit);
+    if (dailyLimit !== null && (!Number.isSafeInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 1_000_000)) {
+      setFormError("El límite diario debe ser un número entero entre 1 y 1 000 000.");
+      return;
+    }
     if (canManageRecipes && recipe.some((line) => !line.ingredientId || !Number.isFinite(Number(line.quantity)) || Number(line.quantity) <= 0)) {
       setFormError("Selecciona cada insumo e indica la cantidad que se utiliza por platillo.");
       return;
@@ -175,6 +184,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
       description: productDescription.trim(),
       categoryId: productCategory,
       price,
+      dailyLimit,
       emoji: productEmoji,
       fulfillment: productFulfillment,
       ...(canManageRecipes ? {
@@ -301,6 +311,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
             <label>Nombre<input autoFocus value={productName} onChange={(event) => setProductName(event.target.value)} placeholder="Ej. Ravioles de ricotta" required /></label>
             <label>Categoría<select value={productCategory} onChange={(event) => setProductCategory(event.target.value)} required>{categories.map((category) => <option value={category.id} key={category.id}>{category.name}</option>)}</select></label>
             <label>Precio<input type="number" min="0.01" step="0.01" value={productPrice} onChange={(event) => setProductPrice(event.target.value)} placeholder="0.00" required /></label>
+            <label className="product-daily-limit-field">Límite diario (unidades)<input type="number" min="1" max="1000000" step="1" value={productDailyLimit} onChange={(event) => setProductDailyLimit(event.target.value)} placeholder="Sin límite" /><small>Unidades máximas para vender hoy. Déjalo vacío si no quieres limitarlo.</small></label>
             <label>Preparación<select value={productFulfillment} onChange={(event) => setProductFulfillment(event.target.value === "waiter" ? "waiter" : "kitchen")}><option value="kitchen">Cocina · requiere preparación</option><option value="waiter">Mesero · entrega directa</option></select></label>
             <label className="product-description-field">Descripción para el menú móvil<textarea value={productDescription} onChange={(event) => setProductDescription(event.target.value)} maxLength={500} rows={3} placeholder="Ingredientes, preparación o detalles que verá el cliente al abrir el producto" /><small>Se muestra en la tarjeta y al tocar el producto en el menú QR. Máximo 500 caracteres.</small></label>
             <label>Ícono alternativo<input value={productEmoji} onChange={(event) => setProductEmoji(event.target.value)} maxLength={8} /></label>
@@ -375,8 +386,9 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
               <p>{product.description || "Agrega una descripción para tus clientes."}</p>
               <div className="catalog-card-footer">
                 <strong className={discount?.currentlyActive ? "discount-price" : ""}>{formatMoney(product.price)}{discount?.currentlyActive && <del>{formatMoney(basePrice)}</del>}</strong>
-                <span className={product.available ? "availability-label" : "availability-label off"}><i />{product.available ? "Disponible" : "No disponible"}</span>
+                <span className={product.dailyRemaining === 0 ? "availability-label off" : product.available ? "availability-label" : "availability-label off"}><i />{product.dailyRemaining === 0 ? "Agotado hoy" : product.available ? "Disponible" : "No disponible"}</span>
               </div>
+              {product.dailyLimit != null && <span className="product-daily-stock-summary">Apartadas hoy: {product.dailyCommitted ?? 0} / {product.dailyLimit} · Quedan: {product.dailyRemaining ?? 0}</span>}
               {discount && <span className={`discount-note ${discount.currentlyActive ? "active" : ""}`}>{discount.currentlyActive ? "Descuento activo" : discount.active ? "Descuento programado" : "Descuento pausado"} · {discount.recurrence === "once" ? "una vez" : discount.recurrence === "daily" ? "diario" : "semanal"}</span>}
               {product.recipe && product.recipe.length > 0 && <span className="product-inventory-summary">Insumos: {formatMoney(product.ingredientCost ?? 0)} por platillo · {product.availableServings ?? 0} porciones disponibles</span>}
               {canManage && <div className="product-card-actions">

@@ -8,12 +8,13 @@ from django.core.files.storage import default_storage
 from django.http import JsonResponse
 from django.db import transaction
 from django.db.models import Avg, Sum
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_http_methods
 
 from apps.restaurants.models import BusinessProfile
 
-from .models import Ingredient, InventoryMovement, MenuCategory, MenuProduct, MenuProductImage, ProductDiscount, ProductIngredient, ProductReview
+from .models import DailyProductStock, Ingredient, InventoryMovement, MenuCategory, MenuProduct, MenuProductImage, ProductDiscount, ProductIngredient, ProductReview
 from .pricing import discount_is_active, effective_price
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -71,12 +72,17 @@ def _stock_balances(ingredient_ids):
     }
 
 
-def _product_json(product, now=None, include_inventory=False, balances=None):
+def _product_json(product, now=None, include_inventory=False, balances=None, daily_committed=None, public=False):
     try:
         discount = product.discount_schedule
     except ProductDiscount.DoesNotExist:
         discount = None
     price, _amount = effective_price(product, discount, now)
+    if daily_committed is None:
+        daily_committed = DailyProductStock.objects.filter(
+            product=product,
+            business_date=timezone.localdate(),
+        ).values_list("reserved_quantity", flat=True).first() or 0
     image_urls = []
     if product.image:
         image_urls.append(product.image.url)
@@ -91,7 +97,18 @@ def _product_json(product, now=None, include_inventory=False, balances=None):
         "emoji": product.emoji,
         "imageUrl": image_urls[0] if image_urls else "",
         "imageUrls": image_urls,
-        "available": product.available,
+        "available": product.available and (
+            not public
+            or product.daily_limit is None
+            or daily_committed < product.daily_limit
+        ),
+        "dailyLimit": product.daily_limit,
+        "dailyCommitted": daily_committed,
+        "dailyRemaining": (
+            max(0, product.daily_limit - daily_committed)
+            if product.daily_limit is not None
+            else None
+        ),
         "fulfillment": product.fulfillment,
         "discount": _discount_json(product, discount, now),
     }
@@ -211,6 +228,20 @@ def _validate_product(payload, partial=False):
         if not price.is_finite() or price < 0 or price > Decimal("99999999.99"):
             raise ValueError("El precio debe ser mayor o igual a cero.")
         values["price"] = price.quantize(Decimal("0.01"))
+    if "dailyLimit" in payload or not partial:
+        raw_daily_limit = payload.get("dailyLimit")
+        if raw_daily_limit is None or raw_daily_limit == "":
+            values["daily_limit"] = None
+        else:
+            if isinstance(raw_daily_limit, bool) or not (
+                isinstance(raw_daily_limit, int)
+                or isinstance(raw_daily_limit, str) and raw_daily_limit.isdecimal()
+            ):
+                raise ValueError("El límite diario debe ser un número entero positivo.")
+            daily_limit = int(raw_daily_limit)
+            if not 1 <= daily_limit <= 1_000_000:
+                raise ValueError("El límite diario debe estar entre 1 y 1 000 000 unidades.")
+            values["daily_limit"] = daily_limit
     if "emoji" in payload or not partial:
         emoji = payload.get("emoji", "🍽️")
         if not isinstance(emoji, str) or len(emoji) > 8:
@@ -371,6 +402,13 @@ def menu_catalog(request):
     if not dashboard:
         product_query = product_query.filter(available=True)
     products = list(product_query.all())
+    daily_stock = {
+        row["product_id"]: row["reserved_quantity"]
+        for row in DailyProductStock.objects.filter(
+            product_id__in=[product.pk for product in products],
+            business_date=timezone.localdate(),
+        ).values("product_id", "reserved_quantity")
+    }
     ingredient_ids = {
         line.ingredient_id
         for product in products
@@ -381,7 +419,13 @@ def menu_catalog(request):
     return JsonResponse({
         "categories": [_category_json(category) for category in MenuCategory.objects.all()],
         "products": [
-            _product_json(product, include_inventory=include_inventory, balances=balances)
+            _product_json(
+                product,
+                include_inventory=include_inventory,
+                balances=balances,
+                daily_committed=daily_stock.get(product.pk, 0),
+                public=not dashboard,
+            )
             for product in products
         ],
         "pricing": {

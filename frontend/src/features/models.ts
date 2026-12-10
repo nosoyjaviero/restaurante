@@ -39,6 +39,9 @@ export type MenuProduct = {
   categoryId: string;
   description: string;
   price: number;
+  dailyLimit?: number | null;
+  dailyCommitted?: number;
+  dailyRemaining?: number | null;
   basePrice?: number;
   emoji: string;
   imageUrl?: string;
@@ -64,6 +67,13 @@ export type MenuProduct = {
     price: number;
   } | null;
 };
+
+export function isProductOrderable(product: MenuProduct | null | undefined): boolean {
+  return Boolean(
+    product?.available
+      && (product.dailyLimit == null || (product.dailyRemaining ?? 0) > 0),
+  );
+}
 
 export type OrderItemStatus = "pending" | "cooking" | "ready" | "waiting" | "delivered";
 

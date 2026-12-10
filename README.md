@@ -144,7 +144,18 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
 - El menú persistente incluye ocho productos iniciales. El negocio puede crear categorías,
   agregar, editar, desactivar o eliminar productos, cargar imágenes PNG/JPEG/GIF/WEBP de hasta
   5 MB y programar descuentos porcentuales o fijos con fechas, horarios y repetición diaria o
-  semanal. El precio aplicado se guarda en cada producto del pedido para conservar el historial.
+  semanal. Cada producto puede tener un límite opcional de unidades por día. Mesa reserva las
+  unidades al registrar el pedido, las devuelve si se anula o rechaza y reinicia el cupo con la
+  fecha local de Costa Rica. Al agotarse, el menú lo marca «Agotado hoy» y el servidor impide
+  agregarlo a nuevos pedidos. El precio aplicado se guarda en cada pedido para conservar el historial.
+- La tienda de delivery está separada del menú QR en `/tienda`; el portal de repartidores está en
+  `/repartidor` y la administración en Delivery. Los pedidos calculan la tarifa por ruta con
+  OpenRouteService, reservan el cupo diario y se pagan al recibir en efectivo o SINPE, con
+  confirmación manual. Para habilitarla se requiere configurar en el servidor
+  `OPENROUTESERVICE_API_KEY`, la ubicación y las tarifas desde el panel. No publiques esa clave.
+  Los repartidores requieren backend público con HTTPS; la configuración actual del proyecto usa
+  SQLite local, por lo que todavía necesita preparación de base de datos y alojamiento antes de
+  operar públicamente.
 - Desde el menú móvil o el punto de venta de la computadora se puede ordenar por piso, mesa,
   comensal y silla. El carrito móvil muestra sus productos aunque la sesión todavía no esté abierta;
   para enviar el pedido se necesita escanear el QR válido de la mesa. Todos los pedidos se registran

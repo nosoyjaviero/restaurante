@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from .models import DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct
+from .models import DailyProductStock, DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct
 
 
 User = get_user_model()
@@ -143,6 +143,75 @@ class InventoryApiTests(TestCase):
             if item["id"] == response.json()["product"]["id"]
         )
         self.assertEqual(public_product["description"], "Café de altura con leche espumada.")
+
+    def test_daily_limit_is_saved_validated_and_exhausted_products_are_unavailable_to_guests(self):
+        category = MenuCategory.objects.create(name="Productos con cupo")
+        response = self.client.post(
+            "/api/menu/products/",
+            data=json.dumps({
+                "name": "Empanada",
+                "categoryId": str(category.pk),
+                "price": 1000,
+                "dailyLimit": 2,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        product_id = response.json()["product"]["id"]
+        product = MenuProduct.objects.get(pk=product_id)
+        self.assertEqual(response.json()["product"]["dailyLimit"], 2)
+
+        DailyProductStock.objects.create(
+            product=product,
+            business_date=timezone.localdate(),
+            reserved_quantity=1,
+        )
+        public_product = next(
+            item for item in self.client.get("/api/menu/").json()["products"]
+            if item["id"] == product_id
+        )
+        self.assertEqual(public_product["dailyCommitted"], 1)
+        self.assertEqual(public_product["dailyRemaining"], 1)
+
+        DailyProductStock.objects.filter(product=product).update(reserved_quantity=2)
+        exhausted = next(
+            item for item in self.client.get("/api/menu/").json()["products"]
+            if item["id"] == product_id
+        )
+        self.assertFalse(exhausted["available"])
+        self.assertEqual(exhausted["dailyRemaining"], 0)
+        dashboard_product = next(
+            item for item in self.client.get("/api/menu/?dashboard=1").json()["products"]
+            if item["id"] == product_id
+        )
+        self.assertEqual(dashboard_product["dailyRemaining"], 0)
+
+        invalid = self.client.patch(
+            f"/api/menu/products/{product_id}/",
+            data=json.dumps({"dailyLimit": 0}),
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_previous_day_stock_does_not_reduce_today_limit(self):
+        product = MenuProduct.objects.create(
+            category=MenuCategory.objects.create(name="Cupo por fecha"),
+            name="Tamales",
+            price=Decimal("1500.00"),
+            daily_limit=2,
+        )
+        DailyProductStock.objects.create(
+            product=product,
+            business_date=timezone.localdate() - timedelta(days=1),
+            reserved_quantity=2,
+        )
+
+        public_product = next(
+            item for item in self.client.get("/api/menu/").json()["products"]
+            if item["id"] == str(product.pk)
+        )
+        self.assertEqual(public_product["dailyCommitted"], 0)
+        self.assertEqual(public_product["dailyRemaining"], 2)
 
 
 class CostaRicanDemoSeedTests(TestCase):

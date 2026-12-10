@@ -26,6 +26,11 @@ class MenuProduct(models.Model):
     name = models.CharField(max_length=120)
     description = models.CharField(max_length=500, blank=True)
     price = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)])
+    daily_limit = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(1_000_000)],
+    )
     emoji = models.CharField(max_length=8, default="🍽️")
     image = models.FileField(upload_to="menu/products/", blank=True)
     available = models.BooleanField(default=True)
@@ -40,6 +45,24 @@ class MenuProduct(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class DailyProductStock(models.Model):
+    product = models.ForeignKey(MenuProduct, on_delete=models.CASCADE, related_name="daily_stock")
+    business_date = models.DateField()
+    reserved_quantity = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product", "business_date"],
+                name="menu_unique_product_daily_stock",
+            ),
+        ]
+        indexes = [models.Index(fields=["business_date", "product"])]
+        verbose_name = "disponibilidad diaria del producto"
+        verbose_name_plural = "disponibilidad diaria de productos"
 
 
 class MenuProductImage(models.Model):

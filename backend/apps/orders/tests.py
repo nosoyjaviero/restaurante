@@ -9,7 +9,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.common.models import FinancialAuditEvent
-from apps.menu.models import DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct, ProductIngredient, ProductReview, ProductView
+from apps.menu.models import DailyProductStock, DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct, ProductIngredient, ProductReview, ProductView
 from apps.restaurants.models import BusinessProfile
 from apps.floorplan.models import FloorPlanConfiguration
 
@@ -1255,3 +1255,107 @@ class OrderHistoryCorrectionTests(TestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.customer, "Ana")
         self.assertEqual(FinancialAuditEvent.objects.filter(entity_type="order").count(), 0)
+
+
+class DailyProductLimitTests(TestCase):
+    def setUp(self):
+        self.category = MenuCategory.objects.create(name="Límite diario")
+        self.product = MenuProduct.objects.create(
+            category=self.category,
+            name="Hamburguesa",
+            price=Decimal("3500.00"),
+            daily_limit=2,
+        )
+
+    def create_counter_order(self, quantity, *, approved=True):
+        return _create_order(
+            {
+                "customer": "Cliente",
+                "items": [{"productId": self.product.pk, "quantity": quantity}],
+            },
+            order_type=Order.Type.COUNTER,
+            approved=approved,
+        )
+
+    def test_orders_reserve_daily_quantity_and_reject_orders_that_exceed_the_limit(self):
+        order = self.create_counter_order(1)
+        stock = DailyProductStock.objects.get(
+            product=self.product,
+            business_date=timezone.localdate(),
+        )
+        self.assertEqual(stock.reserved_quantity, 1)
+
+        self.create_counter_order(1)
+        stock.refresh_from_db()
+        self.assertEqual(stock.reserved_quantity, 2)
+
+        with self.assertRaisesRegex(ValueError, "Quedan 0"):
+            self.create_counter_order(1)
+        stock.refresh_from_db()
+        self.assertEqual(stock.reserved_quantity, 2)
+        self.assertEqual(OrderItem.objects.filter(order_id=order["id"]).count(), 1)
+
+    def test_voiding_or_rejecting_an_order_returns_reserved_quantity(self):
+        owner = User.objects.create_superuser("daily-owner", "daily@example.test", "long-test-password")
+        grant(owner, "manage_orders")
+        self.client.force_login(owner)
+
+        order = self.create_counter_order(2)
+        voided = self.client.post(
+            f"/api/orders/{order['id']}/action/",
+            data=json.dumps({"action": "void", "reason": "Producto no disponible"}),
+            content_type="application/json",
+        )
+        self.assertEqual(voided.status_code, 200, voided.content)
+        stock = DailyProductStock.objects.get(
+            product=self.product,
+            business_date=timezone.localdate(),
+        )
+        self.assertEqual(stock.reserved_quantity, 0)
+
+        pending_order = self.create_counter_order(1, approved=False)
+        item = OrderItem.objects.get(order_id=pending_order["id"])
+        rejected = self.client.post(
+            f"/api/orders/{pending_order['id']}/action/",
+            data=json.dumps({
+                "action": "reject_item",
+                "itemId": item.pk,
+                "reason": "Se agotó",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.content)
+        item.refresh_from_db()
+        stock.refresh_from_db()
+        self.assertEqual(item.approval_status, OrderItem.ApprovalStatus.REJECTED)
+        self.assertEqual(stock.reserved_quantity, 0)
+
+    def test_owner_cannot_edit_an_order_past_the_daily_limit(self):
+        owner = User.objects.create_superuser("daily-editor", "editor@example.test", "long-test-password")
+        self.client.force_login(owner)
+        order = self.create_counter_order(1)
+        item = OrderItem.objects.get(order_id=order["id"])
+
+        response = self.client.patch(
+            f"/api/orders/history/{order['id']}/",
+            data=json.dumps({
+                "reason": "Ajustar cantidad",
+                "items": [{
+                    "id": str(item.pk),
+                    "name": item.name,
+                    "quantity": 3,
+                    "unitPrice": str(item.unit_price),
+                }],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        item.refresh_from_db()
+        self.assertEqual(item.quantity, 1)
+        self.assertEqual(
+            DailyProductStock.objects.get(
+                product=self.product,
+                business_date=timezone.localdate(),
+            ).reserved_quantity,
+            1,
+        )

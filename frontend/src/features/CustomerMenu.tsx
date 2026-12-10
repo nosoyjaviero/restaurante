@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, BellRing, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ClipboardList, Heart, Minus, Plus, Search, ShoppingBag, Sparkles, Star, Utensils, UsersRound } from "lucide-react";
 import { useCurrency } from "../app/currency";
 import BrandLogo from "../app/BrandLogo";
-import type { CartLine, FeeSettings, GuestOrder, GuestPaymentReceipt, GuestPaymentRequestStatus, MenuCategory, MenuProduct, OrderTarget, PaymentRequestMethod, PaymentRequestRecord, PaymentRequestScope, WaiterCallInfo } from "./models";
+import { isProductOrderable, type CartLine, type FeeSettings, type GuestOrder, type GuestPaymentReceipt, type GuestPaymentRequestStatus, type MenuCategory, type MenuProduct, type OrderTarget, type PaymentRequestMethod, type PaymentRequestRecord, type PaymentRequestScope, type WaiterCallInfo } from "./models";
 import { downloadReceiptPdf } from "./receiptPdf";
 
 type CustomerTable = OrderTarget & { seats: number; seatIndex?: number | null };
@@ -162,12 +162,12 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
       const categoryName = categories.find((category) => category.id === product.categoryId)?.name ?? "";
       const matchesCategory = activeCategory === "all"
         || product.categoryId === activeCategory
-        || (activeCategory === "offers" && product.available && product.discount?.currentlyActive === true);
+        || (activeCategory === "offers" && isProductOrderable(product) && product.discount?.currentlyActive === true);
       return matchesCategory
         && (!query || `${product.name} ${product.description} ${categoryName}`.toLocaleLowerCase("es").includes(query));
     });
   }, [activeCategory, categories, products, search]);
-  const offersCount = products.filter((product) => product.available && product.discount?.currentlyActive).length;
+  const offersCount = products.filter((product) => isProductOrderable(product) && product.discount?.currentlyActive).length;
   const defaultCustomerName = table.seatIndex !== null && table.seatIndex !== undefined
     ? `Silla ${table.seatIndex + 1}`
     : seatIndex !== null
@@ -186,7 +186,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
     ? Math.round((cartSubtotal * pricing.serviceChargeRate / 100 + Number.EPSILON) * 100) / 100
     : 0;
   const cartTotal = cartSubtotal + cartTax + cartServiceCharge;
-  const cartHasUnavailableItems = Object.keys(cart).some((productId) => !products.find((product) => product.id === productId)?.available);
+  const cartHasUnavailableItems = Object.keys(cart).some((productId) => !isProductOrderable(products.find((product) => product.id === productId)));
   const fallbackOrderTotal = (order: GuestOrder) => order.items.reduce(
     (orderSum, item) => orderSum + (item.approvalStatus === "rejected" ? 0 : item.quantity * item.unitPrice),
     0,
@@ -406,7 +406,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
   }, [paymentRequest?.id, paymentRequest?.status, customerName, confirmedRequestId, qrToken]);
 
   const addToCart = (productId: string) => {
-    if (!products.find((item) => item.id === productId)?.available) return;
+    if (!isProductOrderable(products.find((item) => item.id === productId))) return;
     setCart((current) => ({ ...current, [productId]: (current[productId] ?? 0) + 1 }));
   };
   const removeFromCart = (productId: string) => setCart((current) => {
@@ -697,12 +697,13 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
           const discount = dish.discount?.currentlyActive ? dish.discount : null;
           const appliedDiscount = discount ? discount.kind === "percent" ? `${discount.value}% menos` : `−${formatMoney(discount.amount)}` : "";
           const imageUrls = dish.imageUrls?.length ? dish.imageUrls : dish.imageUrl ? [dish.imageUrl] : [];
-          return <article className={`dish-feed-card ${color} ${dish.available ? "" : "dish-unavailable"} ${discount ? "dish-offer-card" : ""}`} key={dish.id}>
+          const orderable = isProductOrderable(dish);
+          return <article className={`dish-feed-card ${color} ${orderable ? "" : "dish-unavailable"} ${discount ? "dish-offer-card" : ""}`} key={dish.id}>
             <div className="dish-decoration decor-one" /><div className="dish-decoration decor-two" />
             <div className="dish-card-top"><span><Sparkles size={13} /> {categories.find((category) => category.id === dish.categoryId)?.name.toLocaleUpperCase("es")}</span><span>{String(index + 1).padStart(2, "0")} / {String(dishes.length).padStart(2, "0")}</span></div>
             {discount && <div className="offer-glass-badge"><strong>{appliedDiscount}</strong><span>{discount.reason}</span></div>}
             <ProductImageGallery images={imageUrls} emoji={dish.emoji} name={dish.name} className="dish-emoji" />
-            <div className="dish-card-content"><span className="dish-location">CASA OLIVA <i /> HECHO CON CARIÑO</span><button type="button" className="dish-description-trigger" onClick={() => openDishDetails(dish)}><h2>{dish.name}</h2><p>{dish.description || "Toca para conocer más sobre este producto."}</p><span>Ver descripción y opiniones</span></button><div className="dish-price-row"><strong className={discount ? "discount-price" : ""}>{formatMoney(dish.price)}{discount && <del>{formatMoney(dish.basePrice ?? dish.price)}</del>}</strong><button onClick={() => dish.available ? addToCart(dish.id) : removeFromCart(dish.id)} disabled={!dish.available && !cart[dish.id]}><>{!dish.available && cart[dish.id] ? <Minus size={16} /> : <Plus size={16} />}{!dish.available ? cart[dish.id] ? `Quitar (${cart[dish.id]})` : "No disponible" : cart[dish.id] ? `Agregar (${cart[dish.id]})` : "Agregar"}</></button></div></div>
+            <div className="dish-card-content"><span className="dish-location">CASA OLIVA <i /> HECHO CON CARIÑO</span><button type="button" className="dish-description-trigger" onClick={() => openDishDetails(dish)}><h2>{dish.name}</h2><p>{dish.description || "Toca para conocer más sobre este producto."}</p><span>Ver descripción y opiniones</span></button><div className="dish-price-row"><strong className={discount ? "discount-price" : ""}>{formatMoney(dish.price)}{discount && <del>{formatMoney(dish.basePrice ?? dish.price)}</del>}</strong><button onClick={() => orderable ? addToCart(dish.id) : removeFromCart(dish.id)} disabled={!orderable && !cart[dish.id]}><>{!orderable && cart[dish.id] ? <Minus size={16} /> : <Plus size={16} />}{!orderable ? cart[dish.id] ? `Quitar (${cart[dish.id]})` : dish.dailyRemaining === 0 ? "Agotado hoy" : "No disponible" : cart[dish.id] ? `Agregar (${cart[dish.id]})` : "Agregar"}</></button></div></div>
             <div className="dish-side-actions"><button onClick={() => setLiked((current) => current.includes(dish.id) ? current.filter((id) => id !== dish.id) : [...current, dish.id])} aria-label={liked.includes(dish.id) ? "Quitar de favoritos" : "Agregar a favoritos"}><Heart size={19} fill={liked.includes(dish.id) ? "currentColor" : "none"} /></button><span>{liked.includes(dish.id) ? "Te gusta" : "Favorito"}</span></div>
             <div className="feed-progress"><i style={{ width: `${((index + 1) / Math.max(dishes.length, 1)) * 100}%` }} /></div>
           </article>;
@@ -739,17 +740,17 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
                 if (!product) return <p className="form-error" key={productId}>Un producto de tu pedido ya no está disponible en el menú. Quítalo antes de enviar.</p>;
                 return <article key={productId}>
                   <span className="guest-cart-emoji" aria-hidden="true">{product.emoji}</span>
-                  <div className="guest-cart-copy"><strong>{product.name}</strong><small>{formatMoney(product.price)} por unidad{!product.available ? " · No disponible" : ""}</small></div>
+                  <div className="guest-cart-copy"><strong>{product.name}</strong><small>{formatMoney(product.price)} por unidad{!isProductOrderable(product) ? product.dailyRemaining === 0 ? " · Agotado hoy" : " · No disponible" : ""}</small></div>
                   <div className="guest-cart-quantity" aria-label={`Cantidad de ${product.name}`}>
                     <button type="button" aria-label={`Quitar una unidad de ${product.name}`} onClick={() => removeFromCart(productId)}><Minus size={13} /></button>
                     <span>{quantity}</span>
-                    <button type="button" aria-label={`Agregar una unidad de ${product.name}`} disabled={!product.available} onClick={() => addToCart(productId)}><Plus size={13} /></button>
+                    <button type="button" aria-label={`Agregar una unidad de ${product.name}`} disabled={!isProductOrderable(product)} onClick={() => addToCart(productId)}><Plus size={13} /></button>
                   </div>
                   <strong className="guest-cart-line-total">{formatMoney(product.price * quantity)}</strong>
                 </article>;
               })}</div>
               <footer><span>{cartCount} {cartCount === 1 ? "producto" : "productos"} · Subtotal {formatMoney(cartSubtotal)}{pricing.taxEnabled ? ` · IVA ${pricing.taxRate}% ${formatMoney(cartTax)}` : ""}{pricing.serviceChargeEnabled ? ` · Servicio ${pricing.serviceChargeRate}% ${formatMoney(cartServiceCharge)}` : ""}</span><strong>Total {formatMoney(cartTotal)}</strong></footer>
-              {cartHasUnavailableItems && <p className="form-error" role="alert">Quita los productos no disponibles antes de enviar.</p>}
+              {cartHasUnavailableItems && <p className="form-error" role="alert">Quita los productos agotados o no disponibles antes de enviar.</p>}
               <button className="button guest-request-order-button" onClick={() => void submitOrder()} disabled={!canOrder || sending || cartHasUnavailableItems}>{sending ? "Solicitando orden…" : "Solicitar orden"} <ArrowRight size={15} /></button>
             </section>}
           </div>
@@ -796,7 +797,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
                 </>
                 : <small>Aún no hay reseñas.</small>)}
             </section>
-            <button type="button" className="button button-dark" disabled={!selectedDish.available} onClick={() => { addToCart(selectedDish.id); setSelectedDish(null); }}><Plus size={15} /> {selectedDish.available ? "Agregar al pedido" : "No disponible"}</button>
+            <button type="button" className="button button-dark" disabled={!isProductOrderable(selectedDish)} onClick={() => { addToCart(selectedDish.id); setSelectedDish(null); }}><Plus size={15} /> {isProductOrderable(selectedDish) ? "Agregar al pedido" : selectedDish.dailyRemaining === 0 ? "Agotado hoy" : "No disponible"}</button>
           </div>
         </section>
       </div>}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Bell,
@@ -22,6 +22,7 @@ import {
   ShoppingBag,
   Store,
   Table2,
+  Truck,
   BarChart3,
   Eye,
   Users,
@@ -49,7 +50,11 @@ import { CurrencyProvider, useCurrency } from "./currency";
 import { DashboardRequestError, dashboardRequest, dashboardUpload, fetchAuthStatus, type DashboardAuthStatus } from "./api";
 import { applyThemePalette, DEFAULT_THEME_PALETTE, normalizeThemePalette, type ThemePalette } from "./themePalette";
 
-export type Section = "inicio" | "salon" | "pedidos" | "historial" | "cocina" | "menu" | "inventario" | "qr" | "cobros" | "facturas" | "gastos" | "costos" | "negocio" | "usuarios" | "analisis-productos" | "analisis-ingresos" | "cliente";
+const DeliveryStore = lazy(() => import("../features/DeliveryStore"));
+const DeliveryRider = lazy(() => import("../features/DeliveryRider"));
+const DeliveryDashboard = lazy(() => import("../features/DeliveryDashboard"));
+
+export type Section = "inicio" | "salon" | "pedidos" | "delivery" | "historial" | "cocina" | "menu" | "inventario" | "qr" | "cobros" | "facturas" | "gastos" | "costos" | "negocio" | "usuarios" | "analisis-productos" | "analisis-ingresos" | "cliente";
 
 type GuestSessionStatus = "loading" | "not_started" | "requesting" | "awaiting_approval" | "rejected" | "open" | "closed" | "unavailable";
 type GuestTableSession = {
@@ -92,6 +97,7 @@ const navigation = [
   { id: "inicio", label: "Resumen", description: "Ventas y actividad", icon: LayoutDashboard, group: "TRABAJO DIARIO", permission: "view_dashboard" },
   { id: "salon", label: "Plano del salón", description: "Mesas y distribución", icon: Table2, group: "TRABAJO DIARIO", permission: "view_floorplan" },
   { id: "pedidos", label: "Pedidos", description: "Órdenes y entregas", icon: ShoppingBag, badge: "4", group: "TRABAJO DIARIO", permission: "view_orders" },
+  { id: "delivery", label: "Delivery", description: "Repartidores y pedidos web", icon: Truck, group: "TRABAJO DIARIO", permission: "manage_orders" },
   { id: "cocina", label: "Cocina", description: "Comandas y preparación", icon: ChefHat, group: "TRABAJO DIARIO", permission: "view_kitchen" },
   { id: "historial", label: "Historial de pedidos", description: "Buscar, editar y anular", icon: History, group: "TRABAJO DIARIO", permission: "view_orders" },
   { id: "cobros", label: "Cobros", description: "Cuentas y pagos", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_payments" },
@@ -111,6 +117,7 @@ const titles: Record<Section, string> = {
   inicio: "Resumen",
   salon: "Plano del salón",
   pedidos: "Pedidos",
+  delivery: "Delivery",
   historial: "Historial de pedidos",
   cocina: "Comanda de cocina",
   cobros: "Panel de cobro",
@@ -194,6 +201,8 @@ function AppContent() {
   const customerAccessRequestInFlight = useRef(false);
   const guardedMenuUrlRef = useRef("");
   const publicMenu = window.location.pathname === "/menu" || window.location.pathname.startsWith("/menu/");
+  const publicDeliveryStore = window.location.pathname === "/tienda" || window.location.pathname.startsWith("/tienda/");
+  const deliveryRiderMode = window.location.pathname === "/repartidor" || window.location.pathname.startsWith("/repartidor/");
   const waiterMode = window.location.pathname === "/waiter" || window.location.pathname.startsWith("/waiter/");
   const kitchenMode = window.location.pathname === "/kitchen" || window.location.pathname.startsWith("/kitchen/");
   const visibleNavigation = authStatus?.authenticated
@@ -647,7 +656,7 @@ function AppContent() {
     await loadCatalog();
   };
 
-  type ProductInput = { name: string; description: string; categoryId: string; price: number; emoji: string; fulfillment: "kitchen" | "waiter"; recipe?: { ingredientId: string; quantity: number }[]; images?: File[]; removeImages?: boolean };
+  type ProductInput = { name: string; description: string; categoryId: string; price: number; dailyLimit: number | null; emoji: string; fulfillment: "kitchen" | "waiter"; recipe?: { ingredientId: string; quantity: number }[]; images?: File[]; removeImages?: boolean };
   type DiscountInput = {
     kind: "percent" | "amount";
     value: number;
@@ -666,6 +675,7 @@ function AppContent() {
     form.set("description", product.description);
     form.set("categoryId", product.categoryId);
     form.set("price", String(product.price));
+    form.set("dailyLimit", product.dailyLimit === null ? "" : String(product.dailyLimit));
     form.set("emoji", product.emoji);
     form.set("fulfillment", product.fulfillment);
     if (product.recipe) form.set("recipe", JSON.stringify(product.recipe));
@@ -680,7 +690,7 @@ function AppContent() {
       await dashboardUpload("/api/menu/products/", "POST", authStatus.csrfToken, productPayload(product));
     } else {
       await dashboardRequest("/api/menu/products/", "POST", authStatus.csrfToken, {
-        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
+        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
       });
     }
     await loadCatalog();
@@ -692,7 +702,7 @@ function AppContent() {
       await dashboardUpload(`/api/menu/products/${productId}/`, "POST", authStatus.csrfToken, productPayload(product));
     } else {
       await dashboardRequest(`/api/menu/products/${productId}/`, "PATCH", authStatus.csrfToken, {
-        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
+        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
       });
     }
     await loadCatalog();
@@ -1014,6 +1024,8 @@ function AppContent() {
       setSection("inicio");
     }} />;
   }
+  if (publicDeliveryStore) return <Suspense fallback={<main className="delivery-loading">Cargando tienda…</main>}><DeliveryStore /></Suspense>;
+  if (deliveryRiderMode) return <Suspense fallback={<main className="delivery-loading">Cargando portal…</main>}><DeliveryRider /></Suspense>;
 
   if (!authStatus) {
     return <main className="access-page"><section className="access-card"><BrandLogo logoUrl={businessLogoUrl} businessName={businessName} /><h1>Conectando con {businessName}…</h1><p>{authError || "Comprobando la sesión segura del dashboard."}</p>{authError && <button className="button button-dark" onClick={() => void refreshAuthStatus()}>Reintentar</button>}</section></main>;
@@ -1168,6 +1180,7 @@ function AppContent() {
         {section === "inicio" && <Dashboard setSection={setSection} orders={orders} floors={restaurantFloors} />}
         {section === "salon" && <FloorPlan csrfToken={authStatus.csrfToken} editable={hasPermission("manage_floorplan")} orders={orders} floorOrderCounts={floorOrderCounts} canViewOrders={hasPermission("view_orders")} canManageOrders={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} canViewPayments={hasPermission("view_payments")} canManagePayments={hasPermission("manage_payments")} onOpenPayments={openPaymentPanel} onPaymentReviewed={refreshOrders} onCreateOrder={openOrderComposer} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onChangeOrderItemStatus={changeOrderItemStatus} />}
         {section === "pedidos" && <Orders csrfToken={authStatus.csrfToken} orders={orders} floors={restaurantFloors} categories={categories} products={products} pricing={pricing} initialTarget={orderTarget} onTargetUsed={() => setOrderTarget(null)} canManage={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} onChangeStatus={changeOrderItemStatus} canViewPayments={hasPermission("view_payments")} onCreateOrder={createOrder} onOpenPayments={openPaymentPanel} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onCloseSession={closeTableSession} onPaymentReviewed={refreshOrders} />}
+        {section === "delivery" && <Suspense fallback={<section className="page-content delivery-loading">Cargando delivery…</section>}><DeliveryDashboard csrfToken={authStatus.csrfToken} /></Suspense>}
         {section === "historial" && <OrderHistory csrfToken={authStatus.csrfToken} />}
         {section === "cocina" && <KitchenDashboard orders={orders} onChangeStatus={changeOrderItemStatus} canUpdate={hasPermission("manage_kitchen")} onScanCode={scanOrderItemQr} businessName={businessName} logoUrl={businessLogoUrl} paperWidth={receiptPaperWidth} />}
         {section === "cobros" && <PaymentDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_payments")} canManageOrders={hasPermission("manage_orders")} categories={categories} products={products} pricing={pricing} initialTarget={paymentTarget} onInventoryChanged={loadCatalog} />}

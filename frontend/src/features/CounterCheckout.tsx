@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Banknote, CreditCard, Minus, Plus, ReceiptText, Search, ShoppingBag } from "lucide-react";
 import { dashboardRequest } from "../app/api";
 import { useCurrency } from "../app/currency";
-import type { FeeSettings, MenuCategory, MenuProduct } from "./models";
+import { isProductOrderable, type FeeSettings, type MenuCategory, type MenuProduct } from "./models";
 
 type PaymentMethod = "cash" | "sinpe" | "card";
 type CounterSale = {
@@ -42,13 +42,14 @@ function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing
 
   const filteredProducts = useMemo(() => {
     const value = query.trim().toLocaleLowerCase("es");
-    return products.filter((product) => product.available && (
+    return products.filter((product) => (isProductOrderable(product) || (quantities[product.id] ?? 0) > 0) && (
       !value
       || product.name.toLocaleLowerCase("es").includes(value)
       || categories.find((category) => category.id === product.categoryId)?.name.toLocaleLowerCase("es").includes(value)
     ));
-  }, [categories, products, query]);
+  }, [categories, products, query, quantities]);
   const cart = Object.entries(quantities).filter(([, quantity]) => quantity > 0);
+  const cartHasUnavailable = cart.some(([productId]) => !isProductOrderable(products.find((product) => product.id === productId)));
   const subtotal = cart.reduce((sum, [productId, quantity]) =>
     sum + (products.find((product) => product.id === productId)?.price ?? 0) * quantity, 0);
   const taxAmount = pricing.taxEnabled ? Math.round((subtotal * pricing.taxRate / 100 + Number.EPSILON) * 100) / 100 : 0;
@@ -96,6 +97,7 @@ function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing
   const submitSale = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canCheckout || !cart.length || saving) return;
+    if (cartHasUnavailable) return;
     setError("");
     setNotice("");
     setSaving(true);
@@ -146,12 +148,13 @@ function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing
     </header>
     {notice && <p className="counter-success" role="status">{notice}</p>}
     {error && <p className="form-error" role="alert">{error}</p>}
+    {cartHasUnavailable && <p className="counter-permission-note">Uno o más productos se agotaron hoy. Quita esas unidades antes de cobrar.</p>}
     {!canCheckout ? <p className="counter-permission-note">Necesitas permisos para administrar pedidos y pagos para cobrar ventas de mostrador.</p> : <form onSubmit={(event) => void submitSale(event)}>
       <label className="counter-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar productos..." aria-label="Buscar productos para la venta" /></label>
       <div className="counter-product-grid">{filteredProducts.map((product) => <article key={product.id} className="counter-product">
         <span className="counter-product-image">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : product.emoji}</span>
-        <span className="counter-product-info"><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}</small><b>{formatMoney(product.price)}</b></span>
-        <div className="stepper"><button type="button" aria-label={`Quitar ${product.name}`} disabled={!quantities[product.id]} onClick={() => updateQuantity(product.id, -1)}><Minus size={13} /></button><strong>{quantities[product.id] ?? 0}</strong><button type="button" aria-label={`Agregar ${product.name}`} disabled={(quantities[product.id] ?? 0) >= 30} onClick={() => updateQuantity(product.id, 1)}><Plus size={13} /></button></div>
+        <span className="counter-product-info"><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}</small>{!isProductOrderable(product) && <small className="unavailable-note">Agotado hoy</small>}<b>{formatMoney(product.price)}</b></span>
+        <div className="stepper"><button type="button" aria-label={`Quitar ${product.name}`} disabled={!quantities[product.id]} onClick={() => updateQuantity(product.id, -1)}><Minus size={13} /></button><strong>{quantities[product.id] ?? 0}</strong><button type="button" aria-label={`Agregar ${product.name}`} disabled={!isProductOrderable(product) || (quantities[product.id] ?? 0) >= 30} onClick={() => updateQuantity(product.id, 1)}><Plus size={13} /></button></div>
       </article>)}
       {!filteredProducts.length && <p className="floor-empty-state">No hay productos disponibles con esa búsqueda.</p>}</div>
       <div className="counter-checkout-fields">
@@ -167,7 +170,7 @@ function CounterCheckout({ csrfToken, canCheckout, categories, products, pricing
         {pricing.serviceChargeEnabled && <span>Servicio ({pricing.serviceChargeRate}%) <b>{formatMoney(serviceChargeAmount)}</b></span>}
       </div>}
       {method === "card" && <p className="counter-card-note"><CreditCard size={14} /> El cobro se procesa en tu datáfono. Mesa solo registra la referencia; nunca solicita ni guarda el número completo o el código de seguridad.</p>}
-      <footer className="counter-checkout-footer"><span><ShoppingBag size={16} /> Total a cobrar <strong>{formatMoney(total)}</strong></span><button className="button button-dark" type="submit" disabled={!cart.length || saving || total <= 0}>{saving ? "Procesando..." : `Cobrar venta · ${formatMoney(total)}`} {method === "cash" ? <Banknote size={15} /> : method === "card" ? <CreditCard size={15} /> : <ReceiptText size={15} />}</button></footer>
+      <footer className="counter-checkout-footer"><span><ShoppingBag size={16} /> Total a cobrar <strong>{formatMoney(total)}</strong></span><button className="button button-dark" type="submit" disabled={!cart.length || cartHasUnavailable || saving || total <= 0}>{saving ? "Procesando..." : cartHasUnavailable ? "Quita los agotados" : `Cobrar venta · ${formatMoney(total)}`} {method === "cash" ? <Banknote size={15} /> : method === "card" ? <CreditCard size={15} /> : <ReceiptText size={15} />}</button></footer>
     </form>}
     <section className="counter-recent-sales"><h3>Ventas recientes</h3>{recentSales.length ? recentSales.map((sale) => <article key={sale.id}><span><strong>{sale.customer || "Cliente mostrador"}</strong><small>{paymentLabel(sale.method)} · {new Date(sale.createdAt).toLocaleString("es-CR")}</small><small>{paymentDetail(sale)}</small></span><b>{formatMoney(sale.amount)}</b></article>) : <p>Aún no hay ventas de mostrador.</p>}</section>
   </section>;
