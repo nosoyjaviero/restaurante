@@ -14,6 +14,7 @@ from apps.common.dashboard_views import (
     guest_csrf_token,
     login_dashboard,
     logout_dashboard,
+    shutdown_desktop_app,
     setup_dashboard,
 )
 from apps.common.staff_views import (
@@ -38,6 +39,7 @@ urlpatterns = [
     path("api/auth/login/", login_dashboard, name="dashboard-login"),
     path("api/auth/logout/", logout_dashboard, name="dashboard-logout"),
     path("api/auth/password/", change_dashboard_password, name="dashboard-password"),
+    path("api/system/shutdown/", shutdown_desktop_app, name="desktop-shutdown"),
     path("api/business/", dashboard_business, name="dashboard-business"),
     path("api/business/branding/", dashboard_business_branding, name="business-branding"),
     path("api/business/logo/", dashboard_business_logo, name="business-logo"),
@@ -46,6 +48,7 @@ urlpatterns = [
     path("api/floorplan/tables/", floor_plan_tables, name="floor-plan-tables"),
     path("api/menu/", include("apps.menu.urls")),
     path("api/orders/", include("apps.orders.urls")),
+    path("api/delivery/", include("apps.delivery.urls")),
     path("api/expenses/", include("apps.expenses.urls")),
     path("api/staff/", staff_access, name="staff-access"),
     path("api/staff/users/", create_staff_user, name="staff-user-create"),
@@ -59,6 +62,10 @@ urlpatterns = [
     path("waiter/", frontend_index, name="waiter-app"),
     path("kitchen", frontend_index, name="kitchen-app-index"),
     path("kitchen/", frontend_index, name="kitchen-app"),
+    path("tienda", frontend_index, name="delivery-store-index"),
+    path("tienda/", frontend_index, name="delivery-store"),
+    path("repartidor", frontend_index, name="delivery-driver-index"),
+    path("repartidor/", frontend_index, name="delivery-driver"),
     re_path(
         r"^(?P<asset_path>assets/.+|icons/.+|manifest\.webmanifest|sw\.js)$",
         frontend_asset,

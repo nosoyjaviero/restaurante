@@ -39,7 +39,7 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #7181
 .page-heading{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:27px;gap:20px}
 .eyebrow{font-size:9px;letter-spacing:1.05px;font-weight:700;color:#96968c}.page-heading h1{font:700 28px var(--serif);letter-spacing:-1px;margin:8px 0 5px}.page-heading p{margin:0;color:#8d8e86;font-size:12px}
 .wave{font-size:19px;color:#aabe8d;vertical-align:3px;margin-left:4px}.button{border:1px solid transparent;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:7px;padding:10px 14px;font-size:11px;font-weight:600;white-space:nowrap;transition:background .15s,transform .15s}.button:active{transform:translateY(1px)}
-.button-dark{background:#343a31;color:white}.button-dark:hover{background:#4b5546}.button-light{background:#fff;border-color:#e8e7e0;color:#696a63}.button-light:hover,.button-outline:hover{background:#f7f7f3}.button-small{padding:8px 10px;font-size:10px}
+.button-dark{background:#343a31;color:white}.button-dark:hover{background:#4b5546}.button-light{background:#fff;border-color:#e8e7e0;color:#696a63}.button-light:hover,.button-outline:hover{background:#f7f7f3}.button-danger{background:#b54739;color:white}.button-danger:hover{background:#96392e}.button-small{padding:8px 10px;font-size:10px}
 .button:disabled{opacity:.55;cursor:not-allowed}.button:disabled:hover{transform:none}
 .metric-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px;margin-bottom:18px}
 .metric-card,.panel{background:#fff;border:1px solid #eeede7;border-radius:10px}

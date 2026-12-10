@@ -24,6 +24,13 @@ const statusNames: Record<OrderItemStatus, string> = {
   delivered: "Entregado",
 };
 
+function formatOrderTime(createdAt: string) {
+  const date = new Date(createdAt);
+  return Number.isNaN(date.getTime())
+    ? createdAt
+    : date.toLocaleTimeString("es-CR", { hour: "2-digit", minute: "2-digit" });
+}
+
 function KitchenDashboard({ orders, onChangeStatus, canUpdate, onScanCode, showPrices = true, businessName = "Restaurante", logoUrl = "", paperWidth = "80" }: Props) {
   const { formatMoney } = useCurrency();
   const [printingKey, setPrintingKey] = useState<string | null>(null);
@@ -120,7 +127,7 @@ function KitchenDashboard({ orders, onChangeStatus, canUpdate, onScanCode, showP
             <button type="button" className="button button-light button-small kitchen-print-button" onClick={() => printTable(key)}><Printer size={13} /> Imprimir comanda</button>
             <div className="kitchen-guests">
               {tableOrders.map((order) => <section className="kitchen-guest-order" key={order.id}>
-                <div className="kitchen-guest-heading"><span className="guest-avatar">{order.customer.slice(0, 1).toUpperCase()}</span><strong>{order.customer}</strong><span>{order.id}</span><small>{order.createdAt}</small></div>
+                <div className="kitchen-guest-heading"><span className="guest-avatar">{order.customer.slice(0, 1).toUpperCase()}</span><strong>{order.customer}</strong><span>{order.seatIndex === null || order.seatIndex === undefined ? "Sin silla" : `Silla ${order.seatIndex + 1}`} · {order.id}</span><small>Hora {formatOrderTime(order.createdAt)}</small></div>
                 <div className="kitchen-items">
                   {order.items.map((item) => <div className="kitchen-item" key={item.id}>
                     <div className="kitchen-item-qty">{item.quantity}<span>×</span></div>

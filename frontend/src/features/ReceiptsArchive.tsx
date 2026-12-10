@@ -36,6 +36,9 @@ type SavedReceipt = {
   snapshot: {
     documentTitle: string;
     fiscalNotice: string;
+    issuedAt?: string;
+    location?: { floorName: string; tableName: string };
+    exchangeRate?: { usdToCrc: string | null; source: string; updatedAt: string | null };
     business: { name: string; cedulaJuridica: string; address: string; phone: string; email: string; logoUrl: string };
     tableName: string;
     orders: ReceiptOrder[];
@@ -88,6 +91,9 @@ function ReceiptsArchive({ csrfToken }: { csrfToken: string }) {
   }, []);
 
   const selected = receipts.find((receipt) => receipt.id === selectedId);
+  const receiptCustomers = selected
+    ? [...new Set(selected.snapshot.orders.map((order) => order.customer).filter(Boolean))].join(", ")
+    : "";
   const printReceipt = (receipt: SavedReceipt) => {
     setSelectedId(receipt.id);
     setPrintingId(receipt.id);
@@ -120,6 +126,11 @@ function ReceiptsArchive({ csrfToken }: { csrfToken: string }) {
             {selected.snapshot.business.email && <span>{selected.snapshot.business.email}</span>}
           </div>
           <div className="receipt-document-title"><strong>{selected.snapshot.documentTitle}</strong><span>{selected.number}</span></div>
+          <div className="receipt-metadata">
+            <span>Fecha y hora <b>{new Date(selected.snapshot.issuedAt ?? selected.createdAt).toLocaleString("es-CR")}</b></span>
+            <span>Ubicación <b>{[selected.snapshot.location?.floorName, selected.snapshot.location?.tableName ?? selected.snapshot.tableName].filter(Boolean).join(" · ")}</b></span>
+            {receiptCustomers && <span>Cliente <b>{receiptCustomers}</b></span>}
+          </div>
           <p className="receipt-fiscal-notice">{selected.snapshot.fiscalNotice}</p>
           <div className="receipt-order-lines">{selected.snapshot.orders.map((order) => <section key={order.id}>
             <h3>{order.customer} · {order.seatIndex === null ? order.tableName : `Silla ${order.seatIndex + 1}`}</h3>
@@ -134,6 +145,13 @@ function ReceiptsArchive({ csrfToken }: { csrfToken: string }) {
             {Number(selected.snapshot.summary.balanceDue) > 0 && <span>Saldo pendiente <b>{formatMoney(Number(selected.snapshot.summary.balanceDue))}</b></span>}
           </div>
           <div className="receipt-payment-list"><strong>Pagos</strong>{selected.snapshot.payments.map((payment, index) => <div key={`${payment.createdAt}:${index}`}><span>{paymentMethodName(payment.method)}{payment.customer ? ` · ${payment.customer}` : ""}</span><b>{formatMoney(Number(payment.amount))}</b></div>)}</div>
+          <div className="receipt-exchange-rate">
+            <span>Tipo de cambio USD <b>{selected.snapshot.exchangeRate?.usdToCrc
+              ? `₡${new Intl.NumberFormat("es-CR", { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(Number(selected.snapshot.exchangeRate.usdToCrc))} por USD`
+              : "No disponible"}</b></span>
+            {selected.snapshot.exchangeRate?.source && <small>Fuente: {selected.snapshot.exchangeRate.source === "bank" ? "Banco Central" : "Manual"}</small>}
+            {selected.snapshot.exchangeRate?.updatedAt && <small>Actualizado {new Date(selected.snapshot.exchangeRate.updatedAt).toLocaleString("es-CR")}</small>}
+          </div>
           {selected.snapshot.footer && <p className="receipt-footer">{selected.snapshot.footer}</p>}
         </article>
       </section>}

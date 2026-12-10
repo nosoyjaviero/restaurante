@@ -96,6 +96,8 @@
 :root[data-theme="dark"] .category-tabs button,
 :root[data-theme="dark"] .product-form-fields input,
 :root[data-theme="dark"] .product-form-fields select,
+:root[data-theme="dark"] .product-daily-limit-field small,
+:root[data-theme="dark"] .product-daily-stock-summary,
 :root[data-theme="dark"] .category-create-form input,
 :root[data-theme="dark"] .guest-search,
 :root[data-theme="dark"] .guest-category-tabs button,
@@ -299,6 +301,11 @@
 :root[data-theme="dark"] .status-chip.ready,
 :root[data-theme="dark"] .customer-item-status.ready{background:#2b412e;color:#c3dfb9}
 :root[data-theme="dark"] .guest-page{background:#151a17;color:#edf0eb}
+:root[data-theme="dark"] .guest-review-screen{border-color:#39413b;background:#202722;color:#edf0eb}
+:root[data-theme="dark"] .guest-review-screen-heading p,:root[data-theme="dark"] .guest-review-card>div:first-child>span,:root[data-theme="dark"] .guest-review-card>label{color:#bbc4b9}
+:root[data-theme="dark"] .guest-review-card,:root[data-theme="dark"] .guest-review-empty{border-color:#39413b;background:#20251f;color:#dbe4d7}
+:root[data-theme="dark"] .guest-review-card textarea{border-color:#404940;background:#171d19;color:#edf0eb}
+:root[data-theme="dark"] .guest-review-empty{color:#bbc4b9}
 :root[data-theme="dark"] .guest-header{background:#1b211d;border-color:#343b36}
 :root[data-theme="dark"] .guest-back,
 :root[data-theme="dark"] .guest-cart{color:#d5ddd3}
@@ -413,12 +420,77 @@
 :root[data-theme="dark"] .discount-note{color:#b4bdb2}
 :root[data-theme="dark"] .discount-note.active,
 :root[data-theme="dark"] .discount-price{color:#f0b89c}
+:root[data-theme="dark"] .liquidglass-modal{
+  border-color:rgba(220,233,218,.22);
+  background:rgba(30,38,33,.82);
+  color:#edf0eb;
+  box-shadow:0 24px 80px rgba(0,0,0,.5),inset 0 1px 0 rgba(240,248,237,.12)
+}
+:root[data-theme="dark"] .discount-modal-header strong{color:#edf0eb}
+:root[data-theme="dark"] .profit-loss-summary>header small,
+:root[data-theme="dark"] .profit-loss-summary>p{color:#b4bdb2}
+:root[data-theme="dark"] .profit-loss-summary h2{color:#c3d6b8}
+:root[data-theme="dark"] .profit-loss-summary.loss h2{color:#efaaa0}
+:root[data-theme="dark"] .profit-loss-values article{background:#29322b;border:1px solid #39483b}
+:root[data-theme="dark"] .profit-loss-values span{color:#b4bdb2}
+:root[data-theme="dark"] .profit-loss-values strong{color:#edf0eb}
+:root[data-theme="dark"] .profit-loss-values .profit-loss-result{background:#303c31;border-color:#485b47}
+:root[data-theme="dark"] .profit-loss-values .profit-loss-result strong{color:#b9d6a8}
+:root[data-theme="dark"] .profit-loss-summary.loss .profit-loss-result strong{color:#f0a99b}
+:root[data-theme="dark"] .inventory-create-form,
+:root[data-theme="dark"] .inventory-card,
+:root[data-theme="dark"] .inventory-movements,
+:root[data-theme="dark"] .product-recipe-editor{
+  background:#202722;
+  border-color:#39413b;
+  color:#e8ece6
+}
+:root[data-theme="dark"] .inventory-count,
+:root[data-theme="dark"] .inventory-create-form>div span,
+:root[data-theme="dark"] .inventory-create-form label,
+:root[data-theme="dark"] .inventory-inline-edit label,
+:root[data-theme="dark"] .inventory-purchase-form label,
+:root[data-theme="dark"] .inventory-card-heading small,
+:root[data-theme="dark"] .inventory-card-stats span,
+:root[data-theme="dark"] .inventory-movements>header>span,
+:root[data-theme="dark"] .inventory-movements>p,
+:root[data-theme="dark"] .inventory-movement-list small,
+:root[data-theme="dark"] .product-recipe-editor>header span,
+:root[data-theme="dark"] .product-recipe-empty,
+:root[data-theme="dark"] .product-recipe-row label,
+:root[data-theme="dark"] .product-recipe-cost{color:#b4bdb2}
+:root[data-theme="dark"] .inventory-create-form>div strong,
+:root[data-theme="dark"] .inventory-card-heading h2,
+:root[data-theme="dark"] .inventory-card-stats strong,
+:root[data-theme="dark"] .inventory-movements>header h2,
+:root[data-theme="dark"] .inventory-movement-list strong,
+:root[data-theme="dark"] .inventory-movement-list b,
+:root[data-theme="dark"] .product-recipe-editor>header strong,
+:root[data-theme="dark"] .product-recipe-row>strong,
+:root[data-theme="dark"] .product-recipe-cost strong{color:#edf0eb}
+:root[data-theme="dark"] .inventory-create-form input,
+:root[data-theme="dark"] .inventory-create-form select,
+:root[data-theme="dark"] .inventory-inline-edit input,
+:root[data-theme="dark"] .inventory-purchase-form input,
+:root[data-theme="dark"] .inventory-purchase-form select,
+:root[data-theme="dark"] .product-recipe-row>select,
+:root[data-theme="dark"] .product-recipe-row input{background:#171d19;border-color:#414941;color:#edf0eb}
+:root[data-theme="dark"] .inventory-card-stats,
+:root[data-theme="dark"] .inventory-movement-list>article,
+:root[data-theme="dark"] .product-recipe-row,
+:root[data-theme="dark"] .product-recipe-cost{border-color:#39413b}
+:root[data-theme="dark"] .inventory-icon{background:#2b382d;color:#c1d7b4}
+:root[data-theme="dark"] .inventory-movement-list b.negative{color:#e5a292}
 :root[data-theme="dark"] .dish-price-row del{color:#fff9}
 :root[data-theme="dark"] .dish-detail-modal{background:#202722;border-color:#465047;color:#edf0eb}
 :root[data-theme="dark"] .dish-detail-gallery{background:#171d19}
 :root[data-theme="dark"] .dish-detail-copy>span{color:#b9d1ae}
 :root[data-theme="dark"] .dish-detail-copy p{color:#c1cbc0}
+:root[data-theme="dark"] .guest-tracking-notice{color:#a7afa3}
 :root[data-theme="dark"] .dish-detail-copy del{color:#b4bdb2}
+:root[data-theme="dark"] .dish-reviews{border-color:#39413b}
+:root[data-theme="dark"] .dish-review-summary>small,:root[data-theme="dark"] .dish-reviews>small,:root[data-theme="dark"] .dish-review-item p{color:#c1cbc0}
+:root[data-theme="dark"] .dish-review-item{border-color:#39413b}
 :root[data-theme="dark"] .product-image-arrow{border-color:#ffffff75;background:#202722d9;color:#edf0eb}
 :root[data-theme="dark"] .waiter-app-shell{background:#151a17}
 :root[data-theme="dark"] .waiter-app-header,

@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $frontendDist = Join-Path $root "frontend\dist"
 $versionFile = Join-Path $root "VERSION"
-$version = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "1.0.0" }
+$version = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "1.0.3" }
 $releaseDir = Join-Path $root "release"
 $packagingDistDir = Join-Path $root "packaging\dist"
 
@@ -131,8 +131,13 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Falló la creación de release\$portableName.exe."
         }
-        Copy-Item -Force (Join-Path $releaseDir "$portableName.exe") (Join-Path $releaseDir "Mesa.exe")
-        Write-Host "Ejecutable portable creado: release\$portableName.exe (y release\Mesa.exe)"
+        try {
+            Copy-Item -Force (Join-Path $releaseDir "$portableName.exe") (Join-Path $releaseDir "Mesa.exe")
+            Write-Host "Ejecutable portable creado: release\$portableName.exe (y release\Mesa.exe)"
+        }
+        catch [System.IO.IOException] {
+            Write-Warning "No se pudo actualizar release\Mesa.exe; cierra la instancia en uso. El portable nuevo sí está en release\$portableName.exe."
+        }
     }
 
     if (-not $SkipBootstrapper) {

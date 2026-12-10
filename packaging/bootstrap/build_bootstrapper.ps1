@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $releaseDir = Join-Path $root "release"
 $versionFile = Join-Path $root "VERSION"
-$version = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "1.0.0" }
+$version = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "1.0.1" }
 $sourceFile = Join-Path $PSScriptRoot "MesaBootstrapper.cs"
 $iconFile = Join-Path $root "packaging\icons\mesa.ico"
 

@@ -18,7 +18,7 @@ type PaymentTable = {
   balanceDue: number;
 };
 
-function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, products, pricing, initialTarget }: {
+function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, products, pricing, initialTarget, onInventoryChanged }: {
   csrfToken: string;
   canManage: boolean;
   canManageOrders: boolean;
@@ -26,6 +26,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
   products: MenuProduct[];
   pricing: FeeSettings;
   initialTarget: OrderTarget | null;
+  onInventoryChanged: () => Promise<void>;
 }) {
   const { formatMoney } = useCurrency();
   const [tables, setTables] = useState<PaymentTable[]>([]);
@@ -123,12 +124,18 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
         details,
       });
       await loadTables();
+      void onInventoryChanged().catch((requestError: unknown) => console.error("No se pudo actualizar el inventario después del pago.", requestError));
       setError("");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "No se pudo registrar el cobro.");
     } finally {
       setSaving(false);
     }
+  };
+
+  const paymentRequestReviewed = async () => {
+    await loadTables();
+    void onInventoryChanged().catch((requestError: unknown) => console.error("No se pudo actualizar el inventario después de aprobar el pago.", requestError));
   };
 
   const methodLabel = (value: string) => value === "cash" ? "Efectivo" : value === "sinpe" ? "SINPE Móvil" : value === "card" ? "Tarjeta · datáfono" : "Otro";
@@ -145,8 +152,8 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
       <button role="tab" aria-selected={activeView === "counter"} className={activeView === "counter" ? "selected" : ""} onClick={() => setActiveView("counter")}><ShoppingBag size={15} /> Mostrador · pagar al ordenar</button>
       <button role="tab" aria-selected={activeView === "tables"} className={activeView === "tables" ? "selected" : ""} onClick={() => setActiveView("tables")}><ReceiptText size={15} /> Cuentas de mesas</button>
     </div>
-    {activeView === "counter" ? <CounterCheckout csrfToken={csrfToken} canCheckout={canManage && canManageOrders} categories={categories} products={products} pricing={pricing} /> : <>
-    <PaymentRequestInbox csrfToken={csrfToken} canReview={canManage} onReviewed={loadTables} />
+    {activeView === "counter" ? <CounterCheckout csrfToken={csrfToken} canCheckout={canManage && canManageOrders} categories={categories} products={products} pricing={pricing} onInventoryChanged={onInventoryChanged} /> : <>
+    <PaymentRequestInbox csrfToken={csrfToken} canReview={canManage} onReviewed={paymentRequestReviewed} />
     <section className="payment-summary-strip">
       <div><span className="summary-icon lavender"><ReceiptText size={17} /></span><div><strong>{tables.length}</strong><span>Mesas con cuenta</span></div></div>
       <div><span className="summary-icon green"><Banknote size={17} /></span><div><strong>{formatMoney(tables.reduce((sum, table) => sum + table.paid, 0))}</strong><span>Pagado</span></div></div>

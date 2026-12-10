@@ -2,6 +2,7 @@ from django.urls import path
 
 from .views import (
     counter_orders,
+    analytics,
     create_guest_waiter_call,
     create_guest_payment_request,
     guest_orders,
@@ -21,6 +22,8 @@ from .views import (
     qr_network_status,
     review_payment_request,
     receipts,
+    record_guest_product_view,
+    guest_product_reviews,
     scan_order_item_qr,
     table_sessions,
     update_order_item,
@@ -28,6 +31,7 @@ from .views import (
 )
 
 urlpatterns = [
+    path("analytics/", analytics, name="order-analytics"),
     path("history/", order_history, name="order-history"),
     path("history/<int:order_id>/", order_history_detail, name="order-history-detail"),
     path("", orders, name="orders"),
@@ -36,6 +40,8 @@ urlpatterns = [
     path("<int:order_id>/action/", order_action, name="order-action"),
     path("items/scan/", scan_order_item_qr, name="order-item-qr-scan"),
     path("guest/", guest_orders, name="guest-orders"),
+    path("guest/product-view/", record_guest_product_view, name="guest-product-view"),
+    path("guest/product-reviews/", guest_product_reviews, name="guest-product-reviews"),
     path("guest/payment-requests/", create_guest_payment_request, name="guest-payment-request-create"),
     path("guest/payment-requests/<uuid:request_id>/", guest_payment_request_status, name="guest-payment-request-status"),
     path("guest/session/", guest_table_session, name="guest-table-session"),

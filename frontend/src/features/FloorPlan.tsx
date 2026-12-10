@@ -7,9 +7,9 @@ import { getSeatOrderStatus, type FloorOrderCount, type GuestOrder, type OrderTa
 import PaymentRequestInbox from "./PaymentRequestInbox";
 
 type TableItem = { id: number; x: number; y: number; seats: number; chairAngles: number[]; shape: "round" | "square"; name: string; scale: number };
-type LooseChair = { id: number; x: number; y: number; angle: number; pairId: string | null };
+type LooseChair = { id: number; x: number; y: number; angle: number; pairId: string | null; qrEnabled: boolean };
 type BarChair = { id: number; x: number; y: number; angle: number; qrEnabled: boolean };
-type TableSessionInfo = { id: string; floorId: string; tableId: number; tableName: string; seatIndex: number | null; status: "open" | "closed"; openedAt: string; closedAt: string | null };
+type TableSessionInfo = { id: string; floorId: string; tableId: number; tableName: string; seatIndex: number | null; status: "open" | "closed"; approvalStatus: "pending" | "approved" | "rejected"; customerName: string; approvalReviewedAt?: string | null; openedAt: string; lastActivityAt?: string | null; isConnected?: boolean; closedAt: string | null };
 type QrNetworkStatus = { enabled: boolean; address: string; security: "http" | "https"; message: string };
 type FloorItem = {
   id: string;
@@ -24,6 +24,15 @@ type DragItem = (
   | { kind: "table" | "chair" | "bar" | "barChair" | "entrance"; tableId?: number; chairId?: number; chairIndex?: number }
   | { kind: "looseChair"; chairId: number; pairId: string | null; pointerX: number; pointerY: number; origins: { id: number; x: number; y: number }[] }
 ) & { didMove?: boolean; startX?: number; startY?: number };
+
+const isSessionConnected = (session: TableSessionInfo) => {
+  if (session.status !== "open") return false;
+  if (session.approvalStatus === "pending" || session.isConnected) return true;
+  if (!session.lastActivityAt) return false;
+  const lastActivity = Date.parse(session.lastActivityAt);
+  const age = Date.now() - lastActivity;
+  return Number.isFinite(lastActivity) && age >= -30_000 && age <= 45_000;
+};
 
 const createChairAngles = (count: number) => Array.from({ length: count }, (_, index) => (360 / count) * index);
 const seatStatusLabels: Record<SeatOrderStatus, string> = {
@@ -51,7 +60,19 @@ const initialFloors: FloorItem[] = [
       { id: 5, x: 56, y: 69, seats: 4, shape: "round", name: "Mesa 05" },
       { id: 6, x: 81, y: 69, seats: 2, shape: "round", name: "Mesa 06" },
     ]),
-    bar: { name: "Bar", x: 55, y: 50, width: 19, height: 15, chairs: [] },
+    bar: {
+      name: "Bar",
+      x: 55,
+      y: 50,
+      width: 19,
+      height: 15,
+      chairs: [
+        { id: 7, x: 46, y: 38, angle: 180, qrEnabled: true },
+        { id: 8, x: 52, y: 38, angle: 180, qrEnabled: true },
+        { id: 9, x: 58, y: 38, angle: 180, qrEnabled: true },
+        { id: 10, x: 64, y: 38, angle: 180, qrEnabled: true },
+      ],
+    },
     entrance: { x: 86, y: 82, angle: 0 },
     looseChairs: [],
   },
@@ -79,6 +100,7 @@ function FloorPlan({
   floorOrderCounts,
   canViewOrders,
   canManageOrders,
+  canDeliver,
   canManageSessions,
   canViewPayments,
   canManagePayments,
@@ -88,6 +110,7 @@ function FloorPlan({
   onApproveOrder,
   onVoidOrder,
   onReviewOrderItem,
+  onChangeOrderItemStatus,
 }: {
   qrMode?: boolean;
   editable?: boolean;
@@ -96,6 +119,7 @@ function FloorPlan({
   floorOrderCounts: FloorOrderCount[];
   canViewOrders: boolean;
   canManageOrders: boolean;
+  canDeliver: boolean;
   canManageSessions: boolean;
   canViewPayments: boolean;
   canManagePayments: boolean;
@@ -105,6 +129,7 @@ function FloorPlan({
   onApproveOrder: (orderId: string) => Promise<void>;
   onVoidOrder: (orderId: string, reason: string) => Promise<void>;
   onReviewOrderItem: (orderId: string, itemId: string, action: "approve" | "reject", reason: string) => Promise<void>;
+  onChangeOrderItemStatus: (orderId: string, itemId: string, status: "delivered") => Promise<void>;
 }) {
   const { formatMoney } = useCurrency();
   const [floors, setFloors] = useState(initialFloors);
@@ -126,6 +151,8 @@ function FloorPlan({
   const canvasRef = useRef<HTMLDivElement>(null);
   const canvasWrapRef = useRef<HTMLElement>(null);
   const draggingItem = useRef<DragItem | null>(null);
+  const lastOrderActivation = useRef<{ key: string; at: number } | null>(null);
+  const suppressClickUntil = useRef(0);
   const [canvasFullscreen, setCanvasFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState("");
   const [qrUrl, setQrUrl] = useState("");
@@ -144,7 +171,10 @@ function FloorPlan({
   const [resolvingWaiterCallId, setResolvingWaiterCallId] = useState<number | null>(null);
   const [ordersModalOpen, setOrdersModalOpen] = useState(false);
   const [approvingOrderId, setApprovingOrderId] = useState<string | null>(null);
+  const [deliveringItemId, setDeliveringItemId] = useState<string | null>(null);
   const [orderApprovalError, setOrderApprovalError] = useState("");
+  const [reviewingAccessSessionId, setReviewingAccessSessionId] = useState<string | null>(null);
+  const [accessReviewError, setAccessReviewError] = useState("");
   latestFloors.current = floors;
   layoutDirtyRef.current = layoutDirty;
   const activeFloor = floors.find((floor) => floor.id === activeFloorId) ?? floors[0];
@@ -157,6 +187,7 @@ function FloorPlan({
   const activeEntrance = selected === "entrance" ? activeFloor.entrance : null;
   const selectedLooseChairId = typeof selected === "string" && selected.startsWith("loose:") ? Number(selected.slice(6)) : null;
   const activeLooseChair = selectedLooseChairId === null ? null : activeFloor.looseChairs.find((chair) => chair.id === selectedLooseChairId) ?? null;
+  const selectedLooseChairIndex = activeLooseChair ? activeFloor.looseChairs.findIndex((chair) => chair.id === activeLooseChair.id) : -1;
   const selectedTable = typeof selected === "number" ? tables.find((table) => table.id === selected) : undefined;
   const selectedTarget: OrderTarget | null = selectedTable ? {
     floorId: activeFloor.id,
@@ -169,11 +200,16 @@ function FloorPlan({
     floorName: activeFloor.name,
     tableId: selectedBarChair.id,
     tableName: `${activeFloor.bar.name} · Silla ${selectedBarChairIndex + 1}`,
+  } : activeLooseChair ? {
+    floorId: activeFloor.id,
+    floorName: activeFloor.name,
+    tableId: activeLooseChair.id,
+    tableName: `Silla independiente ${selectedLooseChairIndex + 1}`,
   } : null;
   const selectedSession = selectedTarget
-    ? sessions.find((session) => session.floorId === selectedTarget.floorId && session.tableId === selectedTarget.tableId && session.seatIndex === (selectedBarChair ? null : selectedSeatIndex))
+    ? sessions.find((session) => session.floorId === selectedTarget.floorId && session.tableId === selectedTarget.tableId && session.seatIndex === (selectedBarChair || activeLooseChair ? null : selectedSeatIndex))
     : undefined;
-  const selectedOrderableId = selectedTable?.id ?? selectedBarChair?.id;
+  const selectedOrderableId = selectedTable?.id ?? selectedBarChair?.id ?? activeLooseChair?.id;
   const selectedOrderSessions = selectedOrderableId === undefined
     ? []
     : sessions.filter((session) =>
@@ -182,6 +218,9 @@ function FloorPlan({
       && (selectedSeatIndex === null || session.seatIndex === null || session.seatIndex === selectedSeatIndex),
     );
   const selectedOrderSessionIds = new Set(selectedOrderSessions.map((session) => session.id));
+  const selectedAccessRequests = selectedOrderSessions.filter((session) =>
+    session.status === "open" && session.approvalStatus === "pending",
+  );
   const tableOrders = selectedOrderableId !== undefined ? orders.filter((order) =>
     order.tableId === selectedOrderableId && order.floorId === activeFloor.id
     && (!selectedOrderSessionIds.size || !order.sessionId || selectedOrderSessionIds.has(order.sessionId))
@@ -199,6 +238,8 @@ function FloorPlan({
     )
     : selectedBarChair
       ? activeFloorWaiterCalls.filter((call) => call.tableId === selectedBarChair.id)
+      : activeLooseChair
+        ? activeFloorWaiterCalls.filter((call) => call.tableId === activeLooseChair.id)
       : [];
   const seatStatus = (tableId: number, seatIndex: number): SeatOrderStatus => {
     const tableSession = sessions.find((session) =>
@@ -219,7 +260,117 @@ function FloorPlan({
     );
     return getSeatOrderStatus(seatOrders);
   };
-  const getOrderCounts = (tableId: number, seatIndex?: number): FloorOrderCount =>
+  const seatIsConnected = (tableId: number, seatIndex: number) => sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId
+    && session.seatIndex === seatIndex && isSessionConnected(session),
+  );
+  const tableIsConnected = (tableId: number) => sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId && isSessionConnected(session),
+  );
+  const seatNeedsApproval = (tableId: number, seatIndex: number) => orders.some((order) =>
+    order.floorId === activeFloor.id && order.tableId === tableId && order.seatIndex === seatIndex
+    && !order.isApproved && !order.isVoided
+    && order.items.some((item) => item.approvalStatus === "pending"),
+  ) || sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId && session.seatIndex === seatIndex
+    && session.status === "open" && session.approvalStatus === "pending",
+  );
+  const tableNeedsApproval = (tableId: number) => orders.some((order) =>
+    order.floorId === activeFloor.id && order.tableId === tableId && order.seatIndex === null
+    && !order.isApproved && !order.isVoided
+    && order.items.some((item) => item.approvalStatus === "pending"),
+  ) || sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId && session.seatIndex === null
+    && session.status === "open" && session.approvalStatus === "pending",
+  );
+  const independentChairOrders = (tableId: number) => {
+    const currentSession = sessions.find((session) =>
+      session.floorId === activeFloor.id && session.tableId === tableId && session.seatIndex === null,
+    );
+    if (currentSession?.status === "closed") return [];
+    return orders.filter((order) =>
+      order.floorId === activeFloor.id
+      && order.tableId === tableId
+      && order.seatIndex === null
+      && (currentSession
+        ? order.sessionId === currentSession.id
+        : !order.sessionId && (order.balanceDue ?? 0) > 0),
+    );
+  };
+  const independentChairStatus = (tableId: number) => getSeatOrderStatus(independentChairOrders(tableId));
+  const independentChairConnected = (tableId: number) => sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId
+    && session.seatIndex === null && isSessionConnected(session),
+  );
+  const independentChairNeedsApproval = (tableId: number) => orders.some((order) =>
+    order.floorId === activeFloor.id && order.tableId === tableId && order.seatIndex === null
+    && !order.isApproved && !order.isVoided
+    && order.items.some((item) => item.approvalStatus === "pending"),
+  ) || sessions.some((session) =>
+    session.floorId === activeFloor.id && session.tableId === tableId && session.seatIndex === null
+    && session.status === "open" && session.approvalStatus === "pending",
+  );
+  const selectOrderable = (tableId: number, seatIndex: number | null) => {
+    setSelected(tableId);
+    setSelectedSeatIndex(seatIndex);
+    setOrderApprovalError("");
+  };
+  const selectBarChair = (chairId: number) => {
+    setSelected(`bar-chair:${chairId}`);
+    setSelectedSeatIndex(null);
+    setOrderApprovalError("");
+  };
+  const selectLooseChair = (chairId: number) => {
+    setSelected(`loose:${chairId}`);
+    setSelectedSeatIndex(null);
+    setOrderApprovalError("");
+  };
+  const activateOrderable = (key: string, tableId: number, seatIndex: number | null) => {
+    selectOrderable(tableId, seatIndex);
+    const now = Date.now();
+    const previous = lastOrderActivation.current;
+    if (previous?.key === key && now - previous.at <= 450) {
+      lastOrderActivation.current = null;
+      setOrdersModalOpen(true);
+    } else {
+      lastOrderActivation.current = { key, at: now };
+    }
+  };
+  const openOrderableFromKeyboard = (tableId: number, seatIndex: number | null) => {
+    selectOrderable(tableId, seatIndex);
+    lastOrderActivation.current = null;
+    setOrdersModalOpen(true);
+  };
+  const activateBarChair = (chairId: number) => {
+    selectBarChair(chairId);
+    const now = Date.now();
+    const previous = lastOrderActivation.current;
+    const key = `bar-chair:${chairId}`;
+    if (previous?.key === key && now - previous.at <= 450) {
+      lastOrderActivation.current = null;
+      setOrdersModalOpen(true);
+    } else {
+      lastOrderActivation.current = { key, at: now };
+    }
+  };
+  const activateLooseChair = (chairId: number) => {
+    selectLooseChair(chairId);
+    const now = Date.now();
+    const previous = lastOrderActivation.current;
+    const key = `loose-chair:${chairId}`;
+    if (previous?.key === key && now - previous.at <= 450) {
+      lastOrderActivation.current = null;
+      setOrdersModalOpen(true);
+    } else {
+      lastOrderActivation.current = { key, at: now };
+    }
+  };
+  const openIndependentChairFromKeyboard = (chairId: number) => {
+    selectLooseChair(chairId);
+    lastOrderActivation.current = null;
+    setOrdersModalOpen(true);
+  };
+  const getOrderCounts = (tableId: number, seatIndex?: number | null): FloorOrderCount =>
     floorOrderCounts.filter((count) =>
       count.floorId === activeFloor.id
       && count.tableId === tableId
@@ -245,11 +396,13 @@ function FloorPlan({
   const qrBlockedMessage = !editable
     ? "Tu usuario necesita permiso para administrar el plano y generar QR."
     : !selectedTarget
-      ? "Selecciona una silla de mesa o del bar para generar su QR."
+      ? "Selecciona una silla de mesa, del bar o independiente para generar su QR."
       : selectedTable && selectedSeatIndex === null
         ? "Selecciona una silla individual de la mesa para generar su QR."
       : selectedBarChair && !selectedBarChair.qrEnabled
         ? "Activa el QR de esta silla del bar en sus opciones."
+      : activeLooseChair && !activeLooseChair.qrEnabled
+        ? "Activa el QR de esta silla independiente en sus opciones."
         : saving
           ? "Espera a que termine de guardarse el plano."
           : layoutDirty
@@ -352,20 +505,64 @@ function FloorPlan({
     }
   };
 
-  const finishCanvasPointer = () => {
-    const drag = draggingItem.current;
-    if (drag && !drag.didMove && drag.kind === "table" && drag.tableId !== undefined) {
-      setSelected(drag.tableId);
-      setSelectedSeatIndex(null);
-      setOrderApprovalError("");
-      setOrdersModalOpen(true);
-    } else if (drag && !drag.didMove && drag.kind === "chair" && drag.tableId !== undefined && drag.chairIndex !== undefined) {
-      setSelected(drag.tableId);
-      setSelectedSeatIndex(drag.chairIndex);
-      setOrderApprovalError("");
-      setOrdersModalOpen(true);
+  const deliverTableOrderItem = async (orderId: string, itemId: string) => {
+    if (!canDeliver || deliveringItemId !== null) return;
+    setDeliveringItemId(itemId);
+    setOrderApprovalError("");
+    try {
+      await onChangeOrderItemStatus(orderId, itemId, "delivered");
+    } catch (error) {
+      setOrderApprovalError(error instanceof Error ? error.message : "No se pudo registrar la entrega.");
+    } finally {
+      setDeliveringItemId(null);
     }
+  };
+
+  const finishCanvasPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = draggingItem.current;
     draggingItem.current = null;
+    if (drag?.didMove) {
+      lastOrderActivation.current = null;
+      suppressClickUntil.current = Date.now() + 250;
+      return;
+    }
+    if (drag?.kind === "table" && drag.tableId !== undefined) {
+      activateOrderable(`table:${drag.tableId}`, drag.tableId, null);
+      return;
+    }
+    if (drag?.kind === "chair" && drag.tableId !== undefined && drag.chairIndex !== undefined) {
+      activateOrderable(`seat:${drag.tableId}:${drag.chairIndex}`, drag.tableId, drag.chairIndex);
+      return;
+    }
+    if (drag?.kind === "barChair" && drag.chairId !== undefined) {
+      activateBarChair(drag.chairId);
+      return;
+    }
+    if (drag?.kind === "looseChair") {
+      activateLooseChair(drag.chairId);
+      return;
+    }
+    if (Date.now() < suppressClickUntil.current) return;
+    const target = event.target instanceof Element
+      ? event.target.closest<HTMLElement>("[data-orderable-key]")
+      : null;
+    const key = target?.dataset.orderableKey;
+    if (!key) return;
+    if (key.startsWith("seat:")) {
+      const [, tableValue, seatValue] = key.split(":");
+      const tableId = Number(tableValue);
+      const seatIndex = Number(seatValue);
+      if (Number.isInteger(tableId) && Number.isInteger(seatIndex)) activateOrderable(key, tableId, seatIndex);
+    } else if (key.startsWith("table:")) {
+      const tableId = Number(key.slice(6));
+      if (Number.isInteger(tableId)) activateOrderable(key, tableId, null);
+    } else if (key.startsWith("bar-chair:")) {
+      const chairId = Number(key.slice(10));
+      if (Number.isInteger(chairId)) activateBarChair(chairId);
+    } else if (key.startsWith("loose-chair:")) {
+      const chairId = Number(key.slice(12));
+      if (Number.isInteger(chairId)) activateLooseChair(chairId);
+    }
   };
 
   useEffect(() => {
@@ -376,10 +573,25 @@ function FloorPlan({
         const loadedFloors = result.floors.map((floor) => ({
           ...floor,
           entrance: floor.entrance ?? null,
-          looseChairs: floor.looseChairs ?? [],
           bar: floor.bar ? { ...floor.bar, chairs: floor.bar.chairs ?? [] } : null,
           tables: floor.tables.map((table) => ({ ...table, scale: table.scale ?? 1 })),
-        }));
+        })).map((floor) => {
+          const usedIds = new Set([
+            ...floor.tables.map((table) => table.id),
+            ...(floor.bar?.chairs.map((chair) => chair.id) ?? []),
+          ]);
+          let nextId = Math.max(0, ...usedIds);
+          const looseChairs = (floor.looseChairs ?? []).map((chair) => {
+            let id = chair.id;
+            if (usedIds.has(id)) {
+              do { nextId += 1; } while (usedIds.has(nextId));
+              id = nextId;
+            }
+            usedIds.add(id);
+            return { ...chair, id, qrEnabled: chair.qrEnabled ?? true };
+          });
+          return { ...floor, looseChairs };
+        });
         setFloors(loadedFloors);
         setActiveFloorId(loadedFloors[0].id);
         setSelected(defaultSelection(loadedFloors[0]));
@@ -550,7 +762,7 @@ function FloorPlan({
   };
 
   const createQrCode = async () => {
-    if (!selectedTarget || !editable || (selectedBarChair && !selectedBarChair.qrEnabled) || qrLoading) return;
+    if (!selectedTarget || !editable || (selectedBarChair && !selectedBarChair.qrEnabled) || (activeLooseChair && !activeLooseChair.qrEnabled) || qrLoading) return;
     setQrLoading(true);
     setQrError("");
     try {
@@ -594,6 +806,25 @@ function FloorPlan({
       setSessionError(error instanceof Error ? error.message : "No se pudo actualizar la sesión.");
     } finally {
       setSessionUpdating(false);
+    }
+  };
+
+  const reviewAccessRequest = async (session: TableSessionInfo, action: "approve_access" | "reject_access") => {
+    if (!canManageSessions || reviewingAccessSessionId) return;
+    setReviewingAccessSessionId(session.id);
+    setAccessReviewError("");
+    try {
+      const result = await dashboardRequest<{ session: TableSessionInfo }>(
+        "/api/orders/sessions/",
+        "POST",
+        csrfToken,
+        { action, sessionId: session.id },
+      );
+      setSessions((current) => current.map((item) => item.id === result.session.id ? result.session : item));
+    } catch (error) {
+      setAccessReviewError(error instanceof Error ? error.message : "No se pudo revisar la solicitud de acceso.");
+    } finally {
+      setReviewingAccessSessionId(null);
     }
   };
 
@@ -670,6 +901,8 @@ function FloorPlan({
       pointerX: ((event.clientX - rect.left) / rect.width) * 100,
       pointerY: ((event.clientY - rect.top) / rect.height) * 100,
       origins,
+      startX: event.clientX,
+      startY: event.clientY,
     };
     setSelected(`loose:${chair.id}`);
     setSelectedSeatIndex(null);
@@ -681,6 +914,10 @@ function FloorPlan({
     const drag = draggingItem.current;
     if (!canvas || !drag) return;
     if ((drag.kind === "table" || drag.kind === "chair") && drag.startX !== undefined && drag.startY !== undefined && !drag.didMove) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= 8) return;
+      draggingItem.current = { ...drag, didMove: true };
+    }
+    if (drag.kind === "looseChair" && drag.startX !== undefined && drag.startY !== undefined && !drag.didMove) {
       if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= 8) return;
       draggingItem.current = { ...drag, didMove: true };
     }
@@ -776,7 +1013,7 @@ function FloorPlan({
   }));
 
   const addTable = () => {
-    const id = Math.max(0, ...tables.map((table) => table.id), ...(activeFloor.bar?.chairs.map((chair) => chair.id) ?? [])) + 1;
+    const id = Math.max(0, ...tables.map((table) => table.id), ...(activeFloor.bar?.chairs.map((chair) => chair.id) ?? []), ...activeFloor.looseChairs.map((chair) => chair.id)) + 1;
     const candidates = [[50, 78], [16, 50], [84, 50], [50, 18], [18, 78], [82, 78], [18, 18], [82, 18]];
     const [x, y] = candidates.find(([candidateX, candidateY]) =>
       tables.every((table) => Math.abs(table.x - candidateX) > 16 || Math.abs(table.y - candidateY) > 16)
@@ -798,15 +1035,20 @@ function FloorPlan({
   };
 
   const addLooseChair = (pair = false) => {
-    const nextId = Math.max(0, ...activeFloor.looseChairs.map((chair) => chair.id)) + 1;
+    const nextId = Math.max(
+      0,
+      ...tables.map((table) => table.id),
+      ...(activeFloor.bar?.chairs.map((chair) => chair.id) ?? []),
+      ...activeFloor.looseChairs.map((chair) => chair.id),
+    ) + 1;
     const [x, y] = findLooseChairSpot();
     const pairId = pair ? `pair-${Date.now()}-${nextId}` : null;
     const chairs: LooseChair[] = pair
       ? [
-          { id: nextId, x: Math.max(2, x - 3.5), y, angle: 0, pairId },
-          { id: nextId + 1, x: Math.min(98, x + 3.5), y, angle: 0, pairId },
+          { id: nextId, x: Math.max(2, x - 3.5), y, angle: 0, pairId, qrEnabled: true },
+          { id: nextId + 1, x: Math.min(98, x + 3.5), y, angle: 0, pairId, qrEnabled: true },
         ]
-      : [{ id: nextId, x, y, angle: 0, pairId: null }];
+      : [{ id: nextId, x, y, angle: 0, pairId: null, qrEnabled: true }];
     updateActiveFloor((floor) => ({ ...floor, looseChairs: [...floor.looseChairs, ...chairs] }));
     setSelected(`loose:${nextId}`);
     setSelectedSeatIndex(null);
@@ -821,6 +1063,16 @@ function FloorPlan({
         chair.id === activeLooseChair.id || (selectedPairId !== null && chair.pairId === selectedPairId)
           ? update(chair)
           : chair
+      ),
+    }));
+  };
+
+  const updateSelectedLooseChairQr = (qrEnabled: boolean) => {
+    if (!activeLooseChair) return;
+    updateActiveFloor((floor) => ({
+      ...floor,
+      looseChairs: floor.looseChairs.map((chair) =>
+        chair.id === activeLooseChair.id ? { ...chair, qrEnabled } : chair,
       ),
     }));
   };
@@ -870,13 +1122,25 @@ function FloorPlan({
   };
 
   const addBar = () => {
-    updateActiveFloor((floor) => ({ ...floor, bar: { name: "Bar", x: 55, y: 50, width: 19, height: 15, chairs: [] } }));
+    const firstId = Math.max(
+      0,
+      ...tables.map((table) => table.id),
+      ...activeFloor.looseChairs.map((chair) => chair.id),
+    ) + 1;
+    const chairs: BarChair[] = [46, 52, 58, 64].map((x, index) => ({
+      id: firstId + index,
+      x,
+      y: 38,
+      angle: 180,
+      qrEnabled: true,
+    }));
+    updateActiveFloor((floor) => ({ ...floor, bar: { name: "Bar", x: 55, y: 50, width: 19, height: 15, chairs } }));
     setSelected("bar");
   };
 
   const addBarChair = () => {
     if (!activeFloor.bar || activeFloor.bar.chairs.length >= 30) return;
-    const id = Math.max(0, ...tables.map((table) => table.id), ...activeFloor.bar.chairs.map((chair) => chair.id)) + 1;
+    const id = Math.max(0, ...tables.map((table) => table.id), ...activeFloor.bar.chairs.map((chair) => chair.id), ...activeFloor.looseChairs.map((chair) => chair.id)) + 1;
     const count = activeFloor.bar.chairs.length;
     const x = activeFloor.bar.x - activeFloor.bar.width / 2 + (activeFloor.bar.width * (count + 1)) / (Math.min(30, count + 2));
     const belowY = activeFloor.bar.y + activeFloor.bar.height / 2 + 5;
@@ -957,14 +1221,14 @@ function FloorPlan({
           {editable && <button className="button button-dark button-small" onClick={addTable}><Plus size={14} /> Agregar mesa</button>}
           {editable && !activeFloor.bar && <button className="button button-light button-small" onClick={addBar}><Plus size={14} /> Agregar bar</button>}
           {editable && !activeFloor.entrance && <button className="button button-light button-small" onClick={addEntrance}><DoorOpen size={14} /> Agregar entrada</button>}
-          {qrMode && <button className="button button-light button-small" onClick={() => void createQrCode()} disabled={!editable || !selectedTarget || Boolean(selectedTable && selectedSeatIndex === null) || Boolean(selectedBarChair && !selectedBarChair.qrEnabled) || qrLoading || saving || layoutDirty || !qrNetwork?.enabled}><ScanLine size={15} /> {qrLoading ? "Generando…" : "Generar QR de silla"}</button>}
+          {qrMode && <button className="button button-light button-small" onClick={() => void createQrCode()} disabled={!editable || !selectedTarget || Boolean(selectedTable && selectedSeatIndex === null) || Boolean(selectedBarChair && !selectedBarChair.qrEnabled) || Boolean(activeLooseChair && !activeLooseChair.qrEnabled) || qrLoading || saving || layoutDirty || !qrNetwork?.enabled}><ScanLine size={15} /> {qrLoading ? "Generando…" : "Generar QR de silla"}</button>}
         </div>
       </div>
       {qrMode && qrBlockedMessage && <p className="qr-blocked-message" role="status">{qrBlockedMessage}</p>}
 
       <div className="floor-layout">
         <section className="floor-canvas-wrap" ref={canvasWrapRef}>
-          <div className="canvas-caption"><span><i /> {activeFloor.name}</span><span>{editable ? "Arrastra mesas, sillas, bar y entrada · toca una mesa o silla para ver sus pedidos" : "Toca una mesa o silla para consultar sus pedidos"}</span><button className="icon-button canvas-fullscreen-toggle" onClick={() => void toggleCanvasFullscreen()} aria-label={canvasFullscreen ? "Salir de pantalla grande del plano" : "Ver el plano en pantalla grande"} title={canvasFullscreen ? "Salir de pantalla grande" : "Plano en pantalla grande"}>{canvasFullscreen ? <X size={15} /> : <Maximize2 size={15} />}</button></div>
+          <div className="canvas-caption"><span><i /> {activeFloor.name}</span><span>{editable ? "Arrastra mesas y sillas · doble clic o doble toque para abrir sus pedidos" : "Doble clic o doble toque para abrir los pedidos"}</span><button className="icon-button canvas-fullscreen-toggle" onClick={() => void toggleCanvasFullscreen()} aria-label={canvasFullscreen ? "Salir de pantalla grande del plano" : "Ver el plano en pantalla grande"} title={canvasFullscreen ? "Salir de pantalla grande" : "Plano en pantalla grande"}>{canvasFullscreen ? <X size={15} /> : <Maximize2 size={15} />}</button></div>
           {activeFloorWaiterCalls.length > 0 && <div className="canvas-waiter-calls" aria-live="polite">
             <strong><BellRing size={14} /> Llamadas al mesero <span>{activeFloorWaiterCalls.length}</span></strong>
             <div>{activeFloorWaiterCalls.map((call) => <button type="button" key={call.id} onClick={() => selectWaiterCall(call)}>
@@ -975,25 +1239,47 @@ function FloorPlan({
             <div className="floor-wall wall-top" /><div className="floor-wall wall-left" /><div className="floor-wall wall-right" />
             <div className="floor-window" /><div className="floor-plant plant-one">✿</div><div className="floor-plant plant-two">✿</div>
             {activeFloor.bar && <button className={`floor-zone zone-bar ${selected === "bar" ? "selected" : ""}`} style={{ left: `${activeFloor.bar.x}%`, top: `${activeFloor.bar.y}%`, width: `${activeFloor.bar.width}%`, height: `${activeFloor.bar.height}%` }} onPointerDown={editable ? startMovingBar : undefined} onClick={() => { setSelected("bar"); setSelectedSeatIndex(null); }} aria-label={editable ? `Mover ${activeFloor.bar.name}` : activeFloor.bar.name}><span>{activeFloor.bar.name}</span><i /><i /><i /></button>}
-            {activeFloor.bar?.chairs.map((chair, index) => <button
+            {activeFloor.bar?.chairs.map((chair, index) => {
+              const connected = independentChairConnected(chair.id);
+              const counts = getOrderCounts(chair.id, null);
+              const status = independentChairStatus(chair.id);
+              const countStatus = status !== "idle" ? status : counts.pending > 0 ? "pending" : counts.voided > 0 ? "voided" : counts.delivered > 0 ? "delivered" : "idle";
+              const approvalPending = independentChairNeedsApproval(chair.id);
+              const chairPayments = activeFloorPaymentRequests.filter((request) => request.tableId === chair.id);
+              const waiterCall = activeFloorWaiterCalls.find((call) => call.tableId === chair.id);
+              return <button
               key={`bar-chair-${chair.id}`}
-              className={`floor-bar-chair ${selected === `bar-chair:${chair.id}` ? "selected" : ""}`}
-              style={{ left: `${chair.x}%`, top: `${chair.y}%`, transform: `translate(-50%, -50%) rotate(${chair.angle}deg)` }}
+              data-orderable-key={`bar-chair:${chair.id}`}
+              className={`floor-bar-chair seat-status-${countStatus} ${connected ? "seat-connected" : ""} ${approvalPending ? "seat-approval-request" : ""} ${chairPayments.length ? "has-payment-request" : ""} ${selected === `bar-chair:${chair.id}` ? "selected" : ""}`}
+              style={{ left: `${chair.x}%`, top: `${chair.y}%`, "--angle": `${chair.angle}deg`, transform: `translate(-50%, -50%) rotate(${chair.angle}deg)` } as CSSProperties}
               onPointerDown={editable ? (event) => startMovingBarChair(chair, event) : undefined}
-              onClick={(event) => { event.stopPropagation(); setSelected(`bar-chair:${chair.id}`); setSelectedSeatIndex(null); }}
-              aria-label={`Silla ${index + 1} del bar${chair.qrEnabled ? ", QR activado" : ", QR desactivado"}`}
-              title={chair.qrEnabled ? "Silla del bar · QR activado" : "Silla del bar · sin QR"}
-            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}{activeFloorWaiterCalls.some((call) => call.tableId === chair.id) && <span className="bar-waiter-call" title={`Llamada de ${activeFloorWaiterCalls.find((call) => call.tableId === chair.id)?.callerName}`}><BellRing size={9} /></span>}</button>)}
+              onClick={(event) => { event.stopPropagation(); selectBarChair(chair.id); }}
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectBarChair(chair.id); setOrdersModalOpen(true); } }}
+              aria-label={`Silla ${index + 1} del bar${chair.qrEnabled ? ", QR activado" : ", QR desactivado"}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}`}
+              title={`${approvalPending ? "Pedido pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados. ${editable ? "Arrastra para mover; doble clic o doble toque para abrir los pedidos." : "Doble clic o doble toque para abrir los pedidos."}`}
+            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<span className="bar-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="bar-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
+            })}
             {activeFloor.entrance && <button className={`floor-zone zone-entry ${selected === "entrance" ? "selected" : ""}`} style={{ left: `${activeFloor.entrance.x}%`, top: `${activeFloor.entrance.y}%`, transform: `translate(-50%, -50%) rotate(${activeFloor.entrance.angle}deg)` }} onPointerDown={editable ? startMovingEntrance : undefined} onClick={() => { setSelected("entrance"); setSelectedSeatIndex(null); }} aria-label={editable ? "Entrada, arrastra para mover" : "Entrada"}><DoorOpen size={18} /><span>ENTRADA</span></button>}
-            {activeFloor.looseChairs.map((chair) => <button
+            {activeFloor.looseChairs.map((chair, index) => {
+              const connected = independentChairConnected(chair.id);
+              const counts = getOrderCounts(chair.id, null);
+              const status = independentChairStatus(chair.id);
+              const countStatus = status !== "idle" ? status : counts.pending > 0 ? "pending" : counts.voided > 0 ? "voided" : counts.delivered > 0 ? "delivered" : "idle";
+              const approvalPending = independentChairNeedsApproval(chair.id);
+              const waiterCall = activeFloorWaiterCalls.find((call) => call.tableId === chair.id);
+              const chairPayments = activeFloorPaymentRequests.filter((request) => request.tableId === chair.id);
+              return <button
               key={`loose-${chair.id}`}
-              className={`floor-loose-chair ${chair.pairId ? "paired" : ""} ${selected === `loose:${chair.id}` ? "selected" : ""}`}
-              style={{ left: `${chair.x}%`, top: `${chair.y}%`, transform: `translate(-50%, -50%) rotate(${chair.angle}deg)` }}
+              data-orderable-key={`loose-chair:${chair.id}`}
+              className={`floor-loose-chair seat-status-${countStatus} ${chair.pairId ? "paired" : ""} ${connected ? "seat-connected" : ""} ${approvalPending ? "seat-approval-request" : ""} ${chairPayments.length ? "has-payment-request" : ""} ${selected === `loose:${chair.id}` ? "selected" : ""}`}
+              style={{ left: `${chair.x}%`, top: `${chair.y}%`, "--angle": `${chair.angle}deg`, transform: `translate(-50%, -50%) rotate(${chair.angle}deg)` } as CSSProperties}
               onPointerDown={editable ? (event) => startMovingLooseChair(chair, event) : undefined}
-              onClick={() => { setSelected(`loose:${chair.id}`); setSelectedSeatIndex(null); }}
-              aria-label={chair.pairId ? "Silla de una pareja, arrastra para mover el conjunto" : "Silla libre, arrastra para mover"}
-              title={chair.pairId ? "Pareja de sillas; arrastra para mover ambas" : "Silla sin mesa"}
-            ><Armchair size={17} /></button>)}
+              onClick={() => selectLooseChair(chair.id)}
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openIndependentChairFromKeyboard(chair.id); } }}
+              aria-label={`Silla independiente ${index + 1}${chair.pairId ? ", parte de una pareja" : ""}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}`}
+              title={`${approvalPending ? "Solicitud pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados. ${chair.pairId ? "Parte de una pareja; " : ""}${editable ? "Arrastra para mover; doble clic o doble toque para abrir los pedidos." : "Doble clic o doble toque para abrir los pedidos."}`}
+            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<span className="loose-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="chair-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
+            })}
             {tables.map((table) => {
               const tableCounts = getOrderCounts(table.id);
               const tableCountLabel = `${tableCounts.pending} pendientes, ${tableCounts.voided} anulados, ${tableCounts.delivered} entregados`;
@@ -1001,11 +1287,15 @@ function FloorPlan({
               const paymentMethodLabel = (method: PaymentRequestRecord["method"]) => method === "cash" ? "Efectivo" : method === "card" ? "Tarjeta" : "SINPE";
               const paymentRequestLabel = tablePayments.map((request) => `${paymentMethodLabel(request.method)} de ${request.customer || request.tableName}`).join(", ");
               const paymentBadgeLabel = [...new Set(tablePayments.map((request) => paymentMethodLabel(request.method)))].join(" · ");
-              return <button key={`${activeFloor.id}-${table.id}`} className={`floor-table ${table.shape} ${tablePayments.length ? "has-payment-request" : ""} ${selected === table.id ? "chosen" : ""}`} style={{ left: `${table.x}%`, top: `${table.y}%`, "--table-scale": table.scale } as CSSProperties} onPointerDown={editable ? (event) => startMovingTable(table.id, event) : undefined} onClick={() => { setSelected(table.id); setSelectedSeatIndex(null); setOrderApprovalError(""); setOrdersModalOpen(true); }} aria-label={`${table.name}, ${table.seats} sillas. ${tableCountLabel}${tablePayments.length ? `. Solicitud de pago: ${paymentRequestLabel}` : ""}`}>
+              const tableConnected = tableIsConnected(table.id);
+              const tableApprovalPending = tableNeedsApproval(table.id);
+              return <button key={`${activeFloor.id}-${table.id}`} data-orderable-key={`table:${table.id}`} className={`floor-table ${table.shape} ${tablePayments.length ? "has-payment-request" : ""} ${tableConnected ? "has-active-session" : ""} ${tableApprovalPending ? "has-pending-approval" : ""} ${selected === table.id ? "chosen" : ""}`} style={{ left: `${table.x}%`, top: `${table.y}%`, "--table-scale": table.scale } as CSSProperties} onPointerDown={editable ? (event) => startMovingTable(table.id, event) : undefined} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openOrderableFromKeyboard(table.id, null); } }} aria-label={`${table.name}, ${table.seats} sillas. ${tableCountLabel}${tableConnected ? ". Cliente conectado por QR" : ""}${tableApprovalPending ? ". Solicitud pendiente de aprobación" : ""}${tablePayments.length ? `. Solicitud de pago: ${paymentRequestLabel}` : ""}`}>
                 <span className="table-chairs">{table.chairAngles.map((angle, index) => {
                   const status = seatStatus(table.id, index);
                   const counts = getOrderCounts(table.id, index);
                   const seatCall = activeFloorWaiterCalls.find((call) => call.tableId === table.id && call.seatIndex === index);
+                  const connected = seatIsConnected(table.id, index);
+                  const approvalPending = seatNeedsApproval(table.id, index);
                   const countStatus = status !== "idle"
                     ? status
                     : counts.pending > 0
@@ -1016,9 +1306,9 @@ function FloorPlan({
                           ? "delivered"
                           : "idle";
                   const countLabel = `${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados`;
-                  return <i key={index} className={`seat-status-${countStatus}`} role="button" tabIndex={0} aria-label={`Silla ${index + 1} de ${table.name}: ${seatCountStatusLabels[countStatus]}. ${countLabel}${seatCall ? `. Llamada al mesero de ${seatCall.callerName}.` : ""}`} title={`${seatCountStatusLabels[countStatus]}. ${countLabel}. ${seatCall ? `Llamada de ${seatCall.callerName}. ` : ""}${editable ? "Arrastra para acomodar esta silla; toca para ver su pedido." : "Toca para ver su pedido."}`} onPointerDown={editable ? (event) => startMovingChair(table.id, index, event) : undefined} onClick={(event) => { event.stopPropagation(); setSelected(table.id); setSelectedSeatIndex(index); setOrderApprovalError(""); setOrdersModalOpen(true); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); setSelected(table.id); setSelectedSeatIndex(index); setOrderApprovalError(""); setOrdersModalOpen(true); } }} style={{ "--angle": `${angle}deg` } as CSSProperties}><b>{counts.pending + counts.voided + counts.delivered || ""}</b>{seatCall && <span className="seat-waiter-call"><BellRing size={8} /><span>{seatCall.callerName}</span></span>}</i>;
+                  return <i key={index} data-orderable-key={`seat:${table.id}:${index}`} className={`seat-status-${countStatus} ${connected ? "seat-connected" : ""} ${approvalPending ? "seat-approval-request" : ""}`} role="button" tabIndex={0} aria-label={`Silla ${index + 1} de ${table.name}: ${seatCountStatusLabels[countStatus]}. ${countLabel}${connected ? ". Cliente conectado" : ""}${approvalPending ? ". Solicitud pendiente de aprobación" : ""}${seatCall ? `. Llamada al mesero de ${seatCall.callerName}.` : ""}`} title={`${approvalPending ? "Solicitud pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${seatCountStatusLabels[countStatus]}. ${countLabel}. ${seatCall ? `Llamada de ${seatCall.callerName}. ` : ""}${editable ? "Arrastra para mover; doble toque o clic para ver los pedidos." : "Doble toque o clic para ver los pedidos."}`} onPointerDown={editable ? (event) => startMovingChair(table.id, index, event) : undefined} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openOrderableFromKeyboard(table.id, index); } }} style={{ "--angle": `${angle}deg` } as CSSProperties}><span className="seat-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{seatCall && <span className="seat-waiter-call"><BellRing size={8} /><span>{seatCall.callerName}</span></span>}</i>;
                 })}</span>
-                <span className="table-center">{table.shape === "round" ? <span className="table-dot" /> : <Table2 size={19} strokeWidth={1.4} />}</span>
+                <span className={`table-center ${tableConnected ? "seat-connected" : ""} ${tableApprovalPending ? "approval-request" : ""}`}>{table.shape === "round" ? <span className="table-dot" /> : <Table2 size={19} strokeWidth={1.4} />}</span>
                 <span className="table-label">{table.name}</span><span className="table-seat-count"><Armchair size={11} /> {table.seats}</span>
                 <span className="table-order-counts" title={tableCountLabel} aria-hidden="true"><i className="pending">{tableCounts.pending}</i><i className="voided">{tableCounts.voided}</i><i className="delivered">{tableCounts.delivered}</i></span>
                 {tablePayments.length > 0 && <span className="table-payment-request" title={`Cobro solicitado: ${paymentRequestLabel}`}><span aria-hidden="true">$</span>{paymentBadgeLabel}</span>}
@@ -1027,7 +1317,7 @@ function FloorPlan({
             })}
             <div className="floor-scale">5 m</div>
           </div>
-          <div className="canvas-legend"><span><i className="legend-table" /> Mesa disponible</span><span><i className="legend-selected" /> Seleccionada</span><span><Armchair size={14} /> Sillas</span><span><i className="seat-status-dot pending" /> Sin entregar</span><span><i className="seat-status-dot voided" /> Anulado</span><span><i className="seat-status-dot delivered" /> Entregado</span><span><i className="seat-status-dot cooking" /> Preparando</span><span><i className="seat-status-dot ready" /> Listo</span><span><DoorOpen size={14} /> Entrada</span></div>
+          <div className="canvas-legend"><span><i className="legend-table" /> Mesa disponible</span><span><i className="legend-selected" /> Seleccionada</span><span><Armchair size={14} /> Sillas</span><span><i className="seat-status-dot pending" /> Sin entregar</span><span><i className="seat-status-dot voided" /> Anulado</span><span><i className="seat-status-dot delivered" /> Entregado</span><span><i className="seat-status-dot cooking" /> Preparando</span><span><i className="seat-status-dot ready" /> Listo</span><span><i className="seat-status-dot connected" /> Cliente conectado</span><span><i className="seat-status-dot approval" /> Requiere aprobación</span><span><DoorOpen size={14} /> Entrada</span></div>
         </section>
 
         <aside className="floor-side-panel">
@@ -1067,9 +1357,10 @@ function FloorPlan({
             {editable && <label className="field-label">Orientación<input className="floor-size-slider" type="range" min="0" max="360" value={selectedBarChair.angle} onChange={(event) => updateSelectedBarChair((chair) => ({ ...chair, angle: Number(event.target.value) }))} /></label>}
             <label className="bar-qr-toggle"><input type="checkbox" checked={selectedBarChair.qrEnabled} disabled={!editable} onChange={(event) => updateSelectedBarChair((chair) => ({ ...chair, qrEnabled: event.target.checked }))} /><span><strong>Permitir pedidos por QR</strong><small>Desactívalo si este asiento solo recibe pedidos del personal.</small></span></label>
           </> : activeLooseChair ? <>
-            <div className="selected-heading"><div><span className="eyebrow">ELEMENTO SELECCIONADO</span><h3>{activeLooseChair.pairId ? "Pareja de sillas" : "Silla sin mesa"}</h3></div>{editable && <button className="icon-button delete-button" onClick={removeSelectedLooseChair} aria-label="Eliminar silla libre"><Trash2 size={16} /></button>}</div>
-            <p className="field-hint">{activeLooseChair.pairId ? "Las dos sillas de esta pareja se mueven juntas." : "Esta silla se puede ubicar libremente en el plano."}</p>
+            <div className="selected-heading"><div><span className="eyebrow">SILLA INDEPENDIENTE {selectedLooseChairIndex + 1}</span><h3>{activeLooseChair.pairId ? "Silla de una pareja" : "Silla libre"}</h3></div>{editable && <button className="icon-button delete-button" onClick={removeSelectedLooseChair} aria-label="Eliminar silla libre"><Trash2 size={16} /></button>}</div>
+            <p className="field-hint">{activeLooseChair.pairId ? "Esta silla recibe pedidos de forma independiente; ambas se mueven juntas." : "Esta silla puede recibir pedidos y moverse libremente en el plano."}</p>
             {editable && <label className="field-label">Orientación<input className="floor-size-slider" type="range" min="0" max="360" value={activeLooseChair.angle} onChange={(event) => updateSelectedLooseChair((chair) => ({ ...chair, angle: Number(event.target.value) }))} /></label>}
+            <label className="bar-qr-toggle"><input type="checkbox" checked={activeLooseChair.qrEnabled} disabled={!editable} onChange={(event) => updateSelectedLooseChairQr(event.target.checked)} /><span><strong>Permitir pedidos por QR</strong><small>Desactívalo para que esta silla solo reciba pedidos del personal.</small></span></label>
           </> : activeEntrance ? <>
             <div className="selected-heading"><div><span className="eyebrow">ELEMENTO SELECCIONADO</span><h3>Entrada</h3></div>{editable && <button className="icon-button delete-button" onClick={removeEntrance} aria-label="Eliminar entrada"><Trash2 size={16} /></button>}</div>
             <p className="field-hint">{editable ? "Arrastra la entrada a su lugar real. Puedes quitarla y agregarla de nuevo desde la barra." : "Ubicación de acceso al restaurante."}</p>
@@ -1098,8 +1389,8 @@ function FloorPlan({
             onRequestsChange={setPaymentRequests}
             onReviewed={onPaymentReviewed}
           />}
-          {(selectedTable || selectedBarChair) && selectedTarget && <section className="floor-session-card">
-            <div><span className={`session-status-dot ${selectedSession?.status === "open" ? "open" : ""}`} /><span><strong>{selectedSession?.status === "open" ? "Sesión abierta" : selectedSession?.status === "closed" ? "Sesión cerrada" : "Sin sesión iniciada"}</strong><small>{selectedSession?.status === "open" ? "Los teléfonos con este QR pueden pedir." : "El QR no aceptará pedidos hasta iniciar una sesión."}</small></span></div>
+          {(selectedTable || selectedBarChair || activeLooseChair) && selectedTarget && <section className="floor-session-card">
+            <div><span className={`session-status-dot ${selectedSession?.status === "open" ? "open" : ""}`} /><span><strong>{selectedSession?.approvalStatus === "pending" ? "Acceso pendiente" : selectedSession?.status === "open" ? "Sesión abierta" : selectedSession?.status === "closed" ? "Sesión cerrada" : "Sin sesión iniciada"}</strong><small>{selectedSession?.approvalStatus === "pending" ? `Esperando aprobación de ${selectedSession.customerName || "el cliente"}.` : selectedSession?.status === "open" ? "Los teléfonos con este QR pueden pedir." : "El QR no aceptará pedidos hasta iniciar una sesión."}</small></span></div>
             {canManageSessions && <button className="button button-outline" disabled={sessionUpdating} onClick={() => void updateSession(selectedSession?.status === "open" ? "close" : "open")}>{sessionUpdating ? "Actualizando…" : selectedSession?.status === "open" ? "Cerrar sesión" : selectedSession?.status === "closed" ? "Abrir nueva sesión" : "Iniciar sesión"}</button>}
             {sessionError && <p className="form-error" role="alert">{sessionError}</p>}
           </section>}
@@ -1110,12 +1401,23 @@ function FloorPlan({
       {waiterCallError && <p className="form-error waiter-call-error" role="alert">{waiterCallError}</p>}
       {fullscreenError && <p className="fullscreen-error" role="status">{fullscreenError}</p>}
       {qrError && <p className="form-error qr-error" role="alert">{qrError}</p>}
-      {ordersModalOpen && (selectedTable || selectedBarChair) && selectedTarget && canViewOrders && <div className="modal-backdrop floor-orders-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setOrdersModalOpen(false); }}>
+      {ordersModalOpen && (selectedTable || selectedBarChair || activeLooseChair) && selectedTarget && (canViewOrders || canViewPayments || canManagePayments || canManageOrders || canManageSessions) && <div className="modal-backdrop floor-orders-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setOrdersModalOpen(false); }}>
         <section className="floor-orders-modal" role="dialog" aria-modal="true" aria-labelledby="floor-orders-modal-title">
-          <header><div><span className="eyebrow">{selectedBarChair ? "PEDIDOS DEL BAR" : selectedSeatIndex === null ? "PEDIDOS DE LA MESA" : `PEDIDOS DE SILLA ${selectedSeatIndex + 1}`}</span><h2 id="floor-orders-modal-title">{selectedBarChair ? selectedTarget.tableName : selectedSeatIndex === null ? selectedTable?.name : `Silla ${selectedSeatIndex + 1} · ${selectedTable?.name}`}</h2><p>{tableOrders.length} {tableOrders.length === 1 ? "pedido" : "pedidos"} de clientes</p></div><button type="button" className="icon-button" onClick={() => setOrdersModalOpen(false)} aria-label="Cerrar pedidos"><X size={17} /></button></header>
+          <header><div><span className="eyebrow">{selectedBarChair ? "PEDIDOS DEL BAR" : activeLooseChair ? "PEDIDOS DE SILLA INDEPENDIENTE" : selectedSeatIndex === null ? "PEDIDOS DE LA MESA" : `PEDIDOS DE SILLA ${selectedSeatIndex + 1}`}</span><h2 id="floor-orders-modal-title">{selectedBarChair || activeLooseChair ? selectedTarget.tableName : selectedSeatIndex === null ? selectedTable?.name : `Silla ${selectedSeatIndex + 1} · ${selectedTable?.name}`}</h2><p>{tableOrders.length} {tableOrders.length === 1 ? "pedido" : "pedidos"} · {selectedAccessRequests.length} solicitudes de acceso</p></div><button type="button" className="icon-button" onClick={() => setOrdersModalOpen(false)} aria-label="Cerrar pedidos"><X size={17} /></button></header>
           <div className="floor-orders-modal-body">
             {orderApprovalError && <p className="form-error" role="alert">{orderApprovalError}</p>}
-            {tableOrders.length ? <>
+            {accessReviewError && <p className="form-error" role="alert">{accessReviewError}</p>}
+            {selectedAccessRequests.length > 0 && <section className="access-request-inbox" aria-live="polite">
+              <header><div><strong>Solicitudes de acceso al menú</strong><small>Revisa que la persona esté en esta mesa o silla antes de aprobar.</small></div><span>{selectedAccessRequests.length}</span></header>
+              {selectedAccessRequests.map((session) => <article key={session.id}>
+                <div><strong>{session.customerName || "Cliente sin nombre"}</strong><small>{session.tableName} · {new Date(session.openedAt).toLocaleTimeString("es-CR", { hour: "2-digit", minute: "2-digit" })}</small></div>
+                {canManageSessions && <div className="access-request-actions">
+                  <button type="button" className="button button-dark button-small" disabled={reviewingAccessSessionId !== null} onClick={() => void reviewAccessRequest(session, "approve_access")}>{reviewingAccessSessionId === session.id ? "Guardando…" : "Aprobar"}</button>
+                  <button type="button" className="order-void-action button-small" disabled={reviewingAccessSessionId !== null} onClick={() => void reviewAccessRequest(session, "reject_access")}>Rechazar</button>
+                </div>}
+              </article>)}
+            </section>}
+            {canViewOrders && (tableOrders.length ? <>
               {tableOrders.map((order) => <article className="floor-order-preview" key={order.id}>
                 <div className="floor-order-preview-heading"><span className="guest-avatar">{order.customer.slice(0, 1).toUpperCase()}</span><strong>{order.customer}</strong><small>{order.seatIndex === null || order.seatIndex === undefined ? "Sin silla" : `Silla ${order.seatIndex + 1}`} · {new Date(order.createdAt).toLocaleTimeString("es-CR", { hour: "2-digit", minute: "2-digit" })}</small>
                   {order.isApproved === false
@@ -1133,7 +1435,9 @@ function FloorPlan({
                         : item.status === "cooking"
                           ? "Preparando en cocina"
                           : item.status === "ready"
-                            ? "Listo"
+                            ? `Listo${item.readyAt ? ` · ${new Date(item.readyAt).toLocaleTimeString("es-CR", { hour: "2-digit", minute: "2-digit" })}` : ""}${item.readyBy ? ` · ${item.readyBy}` : ""}`
+                            : item.status === "waiting"
+                              ? "Por entregar"
                             : item.status === "delivered"
                               ? "Entregado"
                               : "Enviado a cocina";
@@ -1145,6 +1449,7 @@ function FloorPlan({
                         <button type="button" className="button button-dark button-small" disabled={approvingOrderId !== null} onClick={() => void reviewTableOrderItem(order, item, "approve")}>{approvingOrderId === order.id ? "Guardando…" : "Aprobar"}</button>
                         <button type="button" className="order-void-action button-small" disabled={approvingOrderId !== null} onClick={() => void reviewTableOrderItem(order, item, "reject")}>Rechazar</button>
                       </div>}
+                      {canDeliver && approvalStatus === "approved" && ((item.fulfillment === "waiter" && item.status === "waiting") || (item.fulfillment === "kitchen" && (item.status === "ready" || item.status === "waiting"))) && <button type="button" className="delivery-confirm button-small" disabled={deliveringItemId !== null} onClick={() => void deliverTableOrderItem(order.id, item.id)}><Check size={12} /> {deliveringItemId === item.id ? "Registrando…" : "Entregar"}</button>}
                     </div>
                   </div>;
                 })}
@@ -1152,7 +1457,19 @@ function FloorPlan({
                 {canManageOrders && order.isApproved === false && <button type="button" className="order-void-action" disabled={approvingOrderId !== null} onClick={() => void rejectTableOrder(order.id, order.customer)}>{approvingOrderId === order.id ? "Rechazando…" : "Rechazar pedido completo"}</button>}
               </article>)}
               <div className="floor-order-total"><span>{selectedOrderItems.reduce((sum, item) => sum + item.quantity, 0)} productos · {formatMoney(selectedOrderTotal)} consumo</span><strong>{formatMoney(selectedOrderDue)} pendiente</strong></div>
-            </> : <p className="floor-empty-state">Este {selectedBarChair ? "asiento del bar" : selectedSeatIndex === null ? "mesa" : "asiento"} todavía no tiene pedidos.</p>}
+            </> : <p className="floor-empty-state">Esta {selectedBarChair ? "silla del bar" : activeLooseChair ? "silla independiente" : selectedSeatIndex === null ? "mesa" : "silla"} todavía no tiene pedidos.</p>)}
+            {(canViewPayments || canManagePayments || canManageOrders) && <PaymentRequestInbox
+              csrfToken={csrfToken}
+              canReview={canManagePayments || canManageOrders}
+              floorId={activeFloor.id}
+              tableId={selectedTarget.tableId}
+              seatIndex={selectedTable && selectedSeatIndex !== null ? selectedSeatIndex : undefined}
+              includeReviewed={false}
+              title={selectedSeatIndex !== null ? `Cobros · Silla ${selectedSeatIndex + 1}` : "Solicitudes de cobro"}
+              className="modal-payment-inbox"
+              onRequestsChange={setPaymentRequests}
+              onReviewed={onPaymentReviewed}
+            />}
           </div>
           <footer className="floor-order-actions">{canManageOrders && <button className="button button-outline" onClick={() => { setOrdersModalOpen(false); onCreateOrder(selectedTarget); }}><ShoppingBag size={14} /> Registrar pedido</button>}{canViewPayments && <button className="button button-dark" onClick={() => { setOrdersModalOpen(false); onOpenPayments(selectedTarget); }} disabled={selectedOrderDue <= 0}><ReceiptText size={14} /> Cobrar</button>}</footer>
         </section>

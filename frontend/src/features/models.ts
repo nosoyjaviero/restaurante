@@ -10,18 +10,47 @@ export type FeeSettings = {
   serviceChargeRate: number;
 };
 
+export type InventoryUnit = "g" | "ml" | "unit";
+
+export type InventoryIngredient = {
+  id: string;
+  name: string;
+  baseUnit: InventoryUnit;
+  stock: number;
+  lowStockThreshold: number;
+  averageUnitCost: number;
+  stockCost: number;
+  isLowStock: boolean;
+};
+
+export type ProductRecipeLine = {
+  ingredientId: string;
+  name: string;
+  quantity: number;
+  unit: InventoryUnit;
+  stock: number;
+  unitCost: number;
+  lineCost: number;
+};
+
 export type MenuProduct = {
   id: string;
   name: string;
   categoryId: string;
   description: string;
   price: number;
+  dailyLimit?: number | null;
+  dailyCommitted?: number;
+  dailyRemaining?: number | null;
   basePrice?: number;
   emoji: string;
   imageUrl?: string;
   imageUrls?: string[];
   available: boolean;
   fulfillment?: "kitchen" | "waiter";
+  recipe?: ProductRecipeLine[];
+  ingredientCost?: number;
+  availableServings?: number | null;
   discount?: {
     kind: "percent" | "amount";
     value: number;
@@ -39,6 +68,13 @@ export type MenuProduct = {
   } | null;
 };
 
+export function isProductOrderable(product: MenuProduct | null | undefined): boolean {
+  return Boolean(
+    product?.available
+      && (product.dailyLimit == null || (product.dailyRemaining ?? 0) > 0),
+  );
+}
+
 export type OrderItemStatus = "pending" | "cooking" | "ready" | "waiting" | "delivered";
 
 export type OrderItem = {
@@ -53,9 +89,13 @@ export type OrderItem = {
   status: OrderItemStatus;
   approvalStatus?: "pending" | "approved" | "rejected";
   approvalReason?: string;
+  reviewedAt?: string | null;
+  reviewedBy?: string | null;
   readySource?: "kitchen" | "waiter" | null;
   readyBy?: string | null;
   readyAt?: string | null;
+  deliveredAt?: string | null;
+  deliveredBy?: string | null;
   prepareQrToken?: string;
   readyQrToken?: string;
 };
@@ -71,6 +111,7 @@ export type GuestOrder = {
   sessionId?: string | null;
   sessionStatus?: "open" | "closed" | null;
   isApproved?: boolean;
+  isVoided?: boolean;
   customer: string;
   createdAt: string;
   subtotal?: number;
@@ -83,6 +124,15 @@ export type GuestOrder = {
   balanceDue?: number;
   items: OrderItem[];
 };
+
+export function isPaidAndDeliveredOrder(order: GuestOrder): boolean {
+  const chargeableItems = order.items.filter((item) => item.approvalStatus !== "rejected");
+  const total = order.total ?? order.items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  const balanceDue = order.balanceDue ?? Math.max(0, total - (order.paid ?? 0));
+  return chargeableItems.length > 0
+    && chargeableItems.every((item) => item.status === "delivered")
+    && balanceDue <= 0;
+}
 
 export type SeatOrderStatus = "pending" | "cooking" | "ready" | "idle";
 
@@ -149,6 +199,38 @@ export type PaymentRequestMethod = "cash" | "card" | "sinpe";
 export type PaymentRequestScope = "customer" | "table";
 export type PaymentRequestStatus = "pending" | "approved" | "rejected";
 
+export type GuestReceiptSnapshot = {
+  documentTitle: string;
+  fiscalNotice: string;
+  issuedAt: string;
+  location: { floorName: string; tableName: string };
+  exchangeRate: { usdToCrc: string | null; source: string; updatedAt: string | null };
+  business: { name: string; cedulaJuridica: string; address: string; phone: string; email: string };
+  orders: {
+    customer: string;
+    tableName: string;
+    seatIndex: number | null;
+    createdAt: string;
+    subtotal: string;
+    taxRate: string;
+    taxAmount: string;
+    serviceChargeRate: string;
+    serviceChargeAmount: string;
+    total: string;
+    items: { name: string; quantity: number; unitPrice: string; lineTotal: string }[];
+  }[];
+  payments: { method: string; customer: string; amount: string; createdAt: string }[];
+  summary: { subtotal: string; taxAmount: string; serviceChargeAmount: string; total: string; paid: string; balanceDue: string };
+  footer: string;
+};
+
+export type GuestPaymentReceipt = {
+  number: string;
+  isFinal: boolean;
+  createdAt: string;
+  snapshot: GuestReceiptSnapshot;
+};
+
 export type GuestPaymentRequestStatus = {
   id: string;
   folio: string;
@@ -157,6 +239,7 @@ export type GuestPaymentRequestStatus = {
   amount: number;
   rejectionReason: string;
   reviewedAt: string | null;
+  receipt?: GuestPaymentReceipt | null;
 };
 
 export type PaymentRequestRecord = GuestPaymentRequestStatus & {

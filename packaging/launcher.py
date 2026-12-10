@@ -22,7 +22,7 @@ from pathlib import Path
 from cheroot.wsgi import Server
 
 PREFERRED_PORTS = (8443, 8444, 8445, 8446, 8447, 8448, 8449, 8450)
-APP_VERSION_FALLBACK = "1.0.0"
+APP_VERSION_FALLBACK = "1.0.9"
 
 logger = logging.getLogger("mesa.launcher")
 
@@ -205,7 +205,7 @@ def open_path_in_os(target: Path) -> None:
         logger.warning("No se pudo abrir %s: %s", target, error)
 
 
-def detect_running_mesa(port: int) -> str | None:
+def probe_running_mesa(port: int) -> tuple[str, str | None] | None:
     unverified_ssl = ssl._create_unverified_context()
     for scheme in ("https", "http"):
         conn = None
@@ -221,12 +221,23 @@ def detect_running_mesa(port: int) -> str | None:
                 continue
             payload = json.loads(body.decode("utf-8"))
             if payload.get("service") == "mesa-api":
-                return f"{scheme}://127.0.0.1:{port}/"
+                version = payload.get("version")
+                return (
+                    f"{scheme}://127.0.0.1:{port}/",
+                    version if isinstance(version, str) else None,
+                )
         except (OSError, http.client.HTTPException, ssl.SSLError, ValueError, TimeoutError):
             continue
         finally:
             if conn is not None:
                 conn.close()
+    return None
+
+
+def detect_running_mesa(port: int) -> str | None:
+    running = probe_running_mesa(port)
+    if running and running[1] == app_version():
+        return running[0]
     return None
 
 
@@ -294,7 +305,23 @@ def read_requested_or_saved_port(data_dir: Path) -> int | None:
 def runtime_port(lan_address: str | None, data_dir: Path) -> int:
     port_file = data_dir / "http_port"
     preferred = read_requested_or_saved_port(data_dir)
-    port = available_port(lan_address, preferred_port=preferred)
+    try:
+        port = available_port(lan_address, preferred_port=preferred)
+    except RuntimeError:
+        running = probe_running_mesa(preferred) if preferred is not None else None
+        if (
+            os.getenv("MESA_PORT", "").strip()
+            or running is None
+            or running[1] == app_version()
+        ):
+            raise
+        logger.warning(
+            "La versión %s de Mesa ocupa el puerto guardado %s; iniciando %s en otro puerto.",
+            running[1] or "anterior",
+            preferred,
+            app_version(),
+        )
+        port = available_port(lan_address)
     try:
         port_file.write_text(str(port), encoding="utf-8")
     except OSError as error:
@@ -338,43 +365,113 @@ def ensure_lan_certificate(data_dir: Path, bind_host: str) -> tuple[Path, Path]:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
-        from cryptography.x509.oid import NameOID
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
     except ImportError as error:
         raise RuntimeError("No se pudo cargar el soporte HTTPS de Mesa.") from error
 
     certificate_dir = data_dir / "tls"
+    ca_certificate_path = certificate_dir / "ca-certificate.cer"
+    ca_private_key_path = certificate_dir / "ca-private-key.pem"
     certificate_path = certificate_dir / "certificate.pem"
     private_key_path = certificate_dir / "private-key.pem"
     address_path = certificate_dir / "address"
-    if (
-        certificate_path.is_file()
-        and private_key_path.is_file()
-        and address_path.is_file()
-    ):
-        try:
-            address, valid_until = address_path.read_text(encoding="utf-8").splitlines()
-            expires_at = datetime.fromisoformat(valid_until)
-            if (
-                address == bind_host
-                and expires_at > datetime.now(datetime_timezone.utc) + timedelta(days=7)
-            ):
-                return certificate_path, private_key_path
-        except (OSError, ValueError):
-            pass
 
     certificate_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name != "nt":
         certificate_dir.chmod(0o700)
-    address_path.unlink(missing_ok=True)
     try:
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         now = datetime.now(datetime_timezone.utc)
+        ca_certificate = None
+        ca_private_key = None
+        if ca_certificate_path.is_file() and ca_private_key_path.is_file():
+            try:
+                ca_certificate = x509.load_der_x509_certificate(ca_certificate_path.read_bytes())
+                ca_private_key = serialization.load_pem_private_key(
+                    ca_private_key_path.read_bytes(),
+                    password=None,
+                )
+                if (
+                    ca_certificate.not_valid_after_utc <= now + timedelta(days=30)
+                    or ca_certificate.public_key().public_numbers()
+                    != ca_private_key.public_key().public_numbers()
+                    or not ca_certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                ):
+                    ca_certificate = None
+                    ca_private_key = None
+            except (OSError, TypeError, ValueError, x509.ExtensionNotFound):
+                ca_certificate = None
+                ca_private_key = None
+
+        if ca_certificate is None or ca_private_key is None:
+            ca_private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+            ca_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mesa local CA")])
+            ca_certificate = (
+                x509.CertificateBuilder()
+                .subject_name(ca_subject)
+                .issuer_name(ca_subject)
+                .public_key(ca_private_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(minutes=5))
+                .not_valid_after(now + timedelta(days=3650))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                .add_extension(
+                    x509.KeyUsage(
+                        digital_signature=False,
+                        content_commitment=False,
+                        key_encipherment=False,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=True,
+                        crl_sign=True,
+                        encipher_only=None,
+                        decipher_only=None,
+                    ),
+                    critical=True,
+                )
+                .add_extension(
+                    x509.SubjectKeyIdentifier.from_public_key(ca_private_key.public_key()),
+                    critical=False,
+                )
+                .sign(ca_private_key, hashes.SHA256())
+            )
+            ca_private_key_path.write_bytes(ca_private_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ))
+            ca_certificate_path.write_bytes(ca_certificate.public_bytes(serialization.Encoding.DER))
+
+        certificate_bytes = certificate_path.read_bytes() if certificate_path.is_file() else b""
+        private_key_bytes = private_key_path.read_bytes() if private_key_path.is_file() else b""
+        address_lines = address_path.read_text(encoding="utf-8").splitlines() if address_path.is_file() else []
+        address = address_lines[0] if address_lines else ""
+        if certificate_bytes and private_key_bytes and address == bind_host:
+            try:
+                certificate = x509.load_pem_x509_certificate(certificate_bytes)
+                private_key = serialization.load_pem_private_key(private_key_bytes, password=None)
+                if (
+                    certificate.issuer == ca_certificate.subject
+                    and certificate.not_valid_after_utc > now + timedelta(days=7)
+                    and certificate.public_key().public_numbers()
+                    == private_key.public_key().public_numbers()
+                    and certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+                    == x509.SubjectAlternativeName([
+                        x509.IPAddress(ipaddress.ip_address(bind_host)),
+                        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                        x509.DNSName("localhost"),
+                    ])
+                ):
+                    return certificate_path, private_key_path
+            except (TypeError, ValueError, x509.ExtensionNotFound):
+                pass
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         valid_until = now + timedelta(days=365)
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mesa local")])
         certificate = (
             x509.CertificateBuilder()
             .subject_name(subject)
-            .issuer_name(subject)
+            .issuer_name(ca_certificate.subject)
             .public_key(private_key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(minutes=5))
@@ -388,7 +485,15 @@ def ensure_lan_certificate(data_dir: Path, bind_host: str) -> tuple[Path, Path]:
                 critical=False,
             )
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .sign(private_key, hashes.SHA256())
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_private_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_private_key, hashes.SHA256())
         )
         private_key_path.write_bytes(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -399,8 +504,10 @@ def ensure_lan_certificate(data_dir: Path, bind_host: str) -> tuple[Path, Path]:
         address_path.write_text(f"{bind_host}\n{valid_until.isoformat()}", encoding="utf-8")
         if os.name != "nt":
             private_key_path.chmod(0o600)
+            ca_private_key_path.chmod(0o600)
             certificate_path.chmod(0o600)
             address_path.chmod(0o600)
+            ca_certificate_path.chmod(0o600)
     except (OSError, ValueError) as error:
         raise RuntimeError("No se pudo generar el certificado HTTPS local de Mesa.") from error
     return certificate_path, private_key_path
@@ -432,6 +539,7 @@ def prepare_runtime(data_dir: Path | None = None) -> Path:
 
     os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings"
     os.environ["DJANGO_SECRET_KEY"] = secret_path.read_text(encoding="utf-8").strip()
+    os.environ["MESA_APP_VERSION"] = app_version()
     os.environ["DJANGO_DEBUG"] = "false"
     requested_host = os.getenv("MESA_BIND_HOST", "").strip()
     bind_host = (
@@ -457,6 +565,7 @@ def prepare_runtime(data_dir: Path | None = None) -> Path:
     os.environ["MESA_FRONTEND_DIST"] = str(frontend_dir)
     os.environ["MESA_LAN_ENABLED"] = "true" if lan_mode else "false"
     os.environ["MESA_LAN_GUEST_ONLY"] = "true" if lan_mode else "false"
+    os.environ["MESA_SHUTDOWN_ENABLED"] = "true"
     if lan_mode:
         certificate_path, private_key_path = ensure_lan_certificate(data_dir, bind_host)
         os.environ["MESA_HTTPS"] = "true"
@@ -501,6 +610,7 @@ def _run_tray(
     data_dir: Path,
     log_path: Path,
     stop_servers,
+    shutdown_requested: threading.Event,
     server_threads: list[threading.Thread],
     server_errors: list[Exception],
 ) -> bool:
@@ -565,6 +675,10 @@ def _run_tray(
 
     def monitor_servers() -> None:
         while not stop_requested.is_set():
+            if shutdown_requested.is_set():
+                _log_and_print("Cerrando Mesa por solicitud del panel...")
+                quit_app(icon)
+                return
             if server_errors or not all(thread.is_alive() for thread in server_threads):
                 icon.stop()
                 return
@@ -624,6 +738,9 @@ def main(argv: list[str] | None = None) -> int:
         import django
 
         django.setup()
+        from config.runtime import shutdown_requested
+
+        shutdown_requested.clear()
 
         from django.core.management import call_command
         application = importlib.import_module("config.wsgi").application
@@ -732,13 +849,18 @@ def main(argv: list[str] | None = None) -> int:
                 data_dir=data_dir,
                 log_path=log_path,
                 stop_servers=stop_servers,
+                shutdown_requested=shutdown_requested,
                 server_threads=server_threads,
                 server_errors=server_errors,
             )
 
         if not tray_used:
             while all(server_thread.is_alive() for server_thread in server_threads) and not server_errors:
-                server_threads[0].join(timeout=1)
+                if shutdown_requested.wait(0.25):
+                    _log_and_print("Cerrando Mesa por solicitud del panel...")
+                    stop_servers()
+                    break
+                server_threads[0].join(timeout=0.25)
 
         if server_errors:
             raise RuntimeError("El servidor Django se detuvo.") from server_errors[0]

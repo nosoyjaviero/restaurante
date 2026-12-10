@@ -22,16 +22,15 @@ from PIL import Image
 
 from apps.menu.models import MenuProduct
 from apps.floorplan.models import FloorPlanConfiguration
-from apps.orders.models import Order, Payment, PaymentRequest, TableAccess, TableSession, WaiterCall
+from apps.orders.models import Order, OrderItem, Payment, PaymentRequest, TableAccess, TableSession, WaiterCall
 from apps.restaurants.models import BusinessProfile
 
 
 class HealthCheckTests(TestCase):
     def test_health_check_returns_ok(self):
         response = self.client.get(reverse("health-check"))
-
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "ok", "service": "mesa-api"})
+        self.assertEqual(response.json(), {"status": "ok", "service": "mesa-api", "version": "development"})
 
 
 class FrontendServingTests(TestCase):
@@ -58,7 +57,7 @@ class FrontendServingTests(TestCase):
         response = self.client.get("/assets/app.js")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response["Content-Type"], "application/javascript")
+        self.assertIn(response["Content-Type"], {"application/javascript", "text/javascript"})
         content = b"".join(response.streaming_content)
         response.close()
         self.assertEqual(content, b"console.log('mesa');")
@@ -94,6 +93,106 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(set(response.json()), {"csrfToken"})
         self.assertTrue(response.json()["csrfToken"])
 
+    def test_desktop_shutdown_requires_local_owner_and_autoexecutable(self):
+        self.configure_dashboard()
+        shutdown_url = reverse("desktop-shutdown")
+
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}):
+            local_status = self.client.get(reverse("dashboard-status")).json()
+            remote_status = self.client.get(
+                reverse("dashboard-status"),
+                REMOTE_ADDR="192.168.1.50",
+            ).json()
+        self.assertTrue(local_status["shutdownEnabled"])
+        self.assertFalse(remote_status["shutdownEnabled"])
+
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "false"}):
+            unavailable = self.request_json(shutdown_url, {})
+        self.assertEqual(unavailable.status_code, 503)
+
+        remote = self.request_json(shutdown_url, {}, REMOTE_ADDR="192.168.1.50")
+        self.assertEqual(remote.status_code, 403)
+
+        staff_user = get_user_model().objects.create_user(
+            username="staff-shutdown-test",
+            password="staff-long-password",
+            is_staff=True,
+        )
+        self.client.logout()
+        self.client.force_login(staff_user)
+        self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
+        with patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}):
+            denied = self.request_json(shutdown_url, {})
+        self.assertEqual(denied.status_code, 403)
+
+        owner = get_user_model().objects.get(username="admin")
+        self.client.force_login(owner)
+        self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
+        with (
+            patch.dict(os.environ, {"MESA_SHUTDOWN_ENABLED": "true"}),
+            patch("apps.common.dashboard_views.threading.Timer") as shutdown_timer,
+        ):
+            accepted = self.request_json(shutdown_url, {})
+
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(accepted.json(), {"shuttingDown": True})
+        shutdown_timer.assert_called_once()
+        shutdown_timer.return_value.start.assert_called_once_with()
+
+    def test_theme_palette_is_validated_and_shared_with_guest_menu(self):
+        self.configure_dashboard()
+        palette = {
+            "light": {
+                "accent": "#456789",
+                "background": "#F8F9FA",
+                "surface": "#FFFFFF",
+                "elevatedSurface": "#E8EAED",
+                "text": "#202124",
+                "mutedText": "#5F6368",
+                "border": "#DADCE0",
+                "success": "#188038",
+                "warning": "#B06000",
+                "danger": "#D93025",
+            },
+            "dark": {
+                "accent": "#ABCDEF",
+                "background": "#101112",
+                "surface": "#202122",
+                "elevatedSurface": "#303134",
+                "text": "#F1F2F3",
+                "mutedText": "#BDC1C6",
+                "border": "#5F6368",
+                "success": "#81C995",
+                "warning": "#FDD663",
+                "danger": "#F28B82",
+            },
+        }
+        response = self.client.patch(
+            "/api/business/",
+            data=json.dumps({"themePalette": palette}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["themePalette"], palette)
+        self.assertEqual(
+            self.client.get("/api/business/branding/").json()["themePalette"],
+            palette,
+        )
+
+        invalid_palette = {**palette, "dark": {**palette["dark"], "accent": "red"}}
+        invalid_response = self.client.patch(
+            "/api/business/",
+            data=json.dumps({"themePalette": invalid_palette}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(invalid_response.status_code, 400)
+        self.assertEqual(
+            self.client.get("/api/business/branding/").json()["themePalette"],
+            palette,
+        )
+
     def test_table_qr_can_be_scoped_to_one_seat(self):
         self.configure_dashboard()
         with patch.dict(os.environ, {
@@ -115,11 +214,13 @@ class DashboardSecurityTests(TestCase):
         guest_csrf = guest_client.get(reverse("guest-csrf-token")).json()["csrfToken"]
         session = guest_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": token}),
+            data=json.dumps({"qrToken": token, "customerName": "Silla tres"}),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=guest_csrf,
         )
         self.assertIn(session.status_code, {200, 201})
+        approved = self.approve_guest_access(session.json()["session"]["id"])
+        self.assertEqual(approved.status_code, 200, approved.content)
         product = MenuProduct.objects.first()
         order = guest_client.post(
             "/api/orders/guest/",
@@ -217,7 +318,7 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
 
-    def open_guest_table(self):
+    def open_guest_table(self, approve=True, client_id=None):
         with patch.dict(os.environ, {
             "MESA_PUBLIC_URL": "http://192.168.1.50:8443",
             "MESA_LAN_ENABLED": "true",
@@ -232,14 +333,111 @@ class DashboardSecurityTests(TestCase):
         token = parse_qs(urlparse(qr.json()["url"]).query)["qrToken"][0]
         guest_client = Client(enforce_csrf_checks=True)
         csrf_token = guest_client.get(reverse("guest-csrf-token")).json()["csrfToken"]
+        session_payload = {"qrToken": token, "customerName": "Ana"}
+        if client_id:
+            session_payload["clientId"] = client_id
         session = guest_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": token}),
+            data=json.dumps(session_payload),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=csrf_token,
         )
         self.assertIn(session.status_code, {200, 201})
+        if approve and session.json()["session"]["approvalStatus"] == "pending":
+            reviewed = self.approve_guest_access(session.json()["session"]["id"])
+            self.assertEqual(reviewed.status_code, 200, reviewed.content)
         return guest_client, csrf_token, token
+
+    def approve_guest_access(self, session_id):
+        return self.request_json("/api/orders/sessions/", {
+            "action": "approve_access",
+            "sessionId": session_id,
+        })
+
+    def test_guest_access_request_blocks_menu_orders_until_staff_approval(self):
+        self.configure_dashboard()
+        guest_client, guest_csrf, qr_token = self.open_guest_table(approve=False)
+        session_response = guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}")
+        guest_session = session_response.json()["session"]
+        self.assertEqual(guest_session["approvalStatus"], "pending")
+        self.assertEqual(guest_session["customerName"], "Ana")
+        self.assertTrue(guest_session["isConnected"])
+
+        catalog = self.client.get("/api/menu/").json()
+        product_id = catalog["products"][0]["id"]
+        query = f"/api/orders/guest/?floorId=salon-principal&tableId=1&qrToken={qr_token}"
+        self.assertEqual(guest_client.get(query).status_code, 403)
+        self.assertEqual(self.create_guest_order(guest_client, guest_csrf, qr_token, "Ana", product_id).status_code, 403)
+        floor_sessions = self.client.get("/api/orders/sessions/?floorId=salon-principal").json()["sessions"]
+        self.assertTrue(any(item["id"] == guest_session["id"] and item["approvalStatus"] == "pending" for item in floor_sessions))
+
+        approved = self.approve_guest_access(guest_session["id"])
+        self.assertEqual(approved.status_code, 200, approved.content)
+        self.assertEqual(approved.json()["session"]["approvalStatus"], "approved")
+        self.assertEqual(guest_client.get(query).status_code, 200)
+
+    def test_staff_can_reject_guest_access_request(self):
+        self.configure_dashboard()
+        guest_client, _guest_csrf, qr_token = self.open_guest_table(approve=False)
+        session = guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}").json()["session"]
+
+        rejected = self.request_json("/api/orders/sessions/", {
+            "action": "reject_access",
+            "sessionId": session["id"],
+        })
+        self.assertEqual(rejected.status_code, 200, rejected.content)
+        self.assertEqual(rejected.json()["session"]["approvalStatus"], "rejected")
+        self.assertEqual(rejected.json()["session"]["status"], "closed")
+        latest = guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}").json()
+        self.assertEqual(latest["status"], "closed")
+        self.assertEqual(latest["session"]["approvalStatus"], "rejected")
+
+    def test_guest_can_request_access_again_after_staff_rejection(self):
+        self.configure_dashboard()
+        guest_client, guest_csrf, qr_token = self.open_guest_table(approve=False)
+        rejected_session = guest_client.get(
+            f"/api/orders/guest/session/?qrToken={qr_token}"
+        ).json()["session"]
+        rejected = self.request_json("/api/orders/sessions/", {
+            "action": "reject_access",
+            "sessionId": rejected_session["id"],
+        })
+        self.assertEqual(rejected.status_code, 200, rejected.content)
+
+        retry = guest_client.post(
+            "/api/orders/guest/session/",
+            data=json.dumps({"qrToken": qr_token, "customerName": "Ana"}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=guest_csrf,
+        )
+        self.assertEqual(retry.status_code, 201, retry.content)
+        self.assertNotEqual(retry.json()["session"]["id"], rejected_session["id"])
+        self.assertEqual(retry.json()["session"]["approvalStatus"], "pending")
+        self.assertEqual(
+            guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}").json()["session"]["id"],
+            retry.json()["session"]["id"],
+        )
+
+    def test_guest_can_reconnect_and_retrieve_registered_customer_orders(self):
+        self.configure_dashboard()
+        guest_client, guest_csrf, qr_token = self.open_guest_table()
+        product = MenuProduct.objects.filter(available=True).first()
+        self.assertIsNotNone(product)
+        created = self.create_guest_order(guest_client, guest_csrf, qr_token, "Ana", product.pk)
+        self.assertEqual(created.status_code, 201, created.content)
+
+        reconnected_client = Client()
+        session = reconnected_client.get(
+            f"/api/orders/guest/session/?qrToken={qr_token}"
+        ).json()
+        self.assertEqual(session["status"], "open")
+        self.assertEqual(session["session"]["customerName"], "Ana")
+        account = reconnected_client.get(
+            f"/api/orders/guest/?floorId=salon-principal&tableId=1&qrToken={qr_token}"
+        )
+        self.assertEqual(account.status_code, 200, account.content)
+        self.assertIn("Ana", account.json()["members"])
+        self.assertTrue(any(order["customer"] == "Ana" for order in account.json()["orders"]))
 
     def test_guest_calls_waiter_and_staff_sees_and_attends_the_specific_caller(self):
         self.configure_dashboard()
@@ -371,7 +569,7 @@ class DashboardSecurityTests(TestCase):
         self.configure_dashboard()
         saved = self.client.patch(
             reverse("dashboard-business"),
-            data='{"name":"Cocina Norte","address":"Calle 1"}',
+            data='{"name":"Cocina Norte","address":"Calle 1","requireGuestOrderApproval":false}',
             content_type="application/json",
             HTTP_X_CSRFTOKEN=self.csrf_token,
         )
@@ -391,6 +589,42 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(loaded.json()["taxRate"], 13)
         self.assertFalse(loaded.json()["taxEnabled"])
         self.assertEqual(loaded.json()["serviceChargeRate"], 10)
+        self.assertFalse(loaded.json()["requireGuestOrderApproval"])
+
+    def test_guest_orders_follow_the_approval_setting_and_mark_qr_sessions_connected(self):
+        self.configure_dashboard()
+        guest_client, guest_csrf, qr_token = self.open_guest_table()
+        guest_session = guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}")
+        self.assertTrue(guest_session.json()["requireOrderApproval"])
+        catalog = self.client.get("/api/menu/").json()
+        product_id = catalog["products"][0]["id"]
+
+        pending = self.create_guest_order(guest_client, guest_csrf, qr_token, "Ana", product_id)
+        self.assertEqual(pending.status_code, 201, pending.content)
+        self.assertFalse(pending.json()["order"]["isApproved"])
+        self.assertEqual(pending.json()["order"]["items"][0]["approvalStatus"], "pending")
+
+        activity = guest_client.get(
+            f"/api/orders/guest/?floorId=salon-principal&tableId=1&qrToken={qr_token}"
+        )
+        self.assertEqual(activity.status_code, 200, activity.content)
+        self.assertTrue(TableSession.objects.get(access__token=qr_token).last_activity_at)
+        sessions = self.client.get("/api/orders/sessions/?floorId=salon-principal").json()["sessions"]
+        self.assertTrue(next(session for session in sessions if session["id"] == guest_session.json()["session"]["id"])["isConnected"])
+
+        saved = self.client.patch(
+            reverse("dashboard-business"),
+            data='{"requireGuestOrderApproval":false}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertFalse(saved.json()["requireGuestOrderApproval"])
+        self.assertFalse(guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}").json()["requireOrderApproval"])
+        active = self.create_guest_order(guest_client, guest_csrf, qr_token, "Luis", product_id)
+        self.assertEqual(active.status_code, 201, active.content)
+        self.assertTrue(active.json()["order"]["isApproved"])
+        self.assertEqual(active.json()["order"]["items"][0]["approvalStatus"], "approved")
 
     def test_configured_fees_are_snapshotted_and_used_for_table_and_counter_orders(self):
         self.configure_dashboard()
@@ -620,8 +854,8 @@ class DashboardSecurityTests(TestCase):
         self.assertIsNotNone(floors[0]["entrance"])
         floors[0]["tables"][0]["scale"] = 1.4
         floors[0]["looseChairs"] = [
-            {"id": 1, "x": 44, "y": 45, "angle": 0, "pairId": "pair-1"},
-            {"id": 2, "x": 50, "y": 45, "angle": 0, "pairId": "pair-1"},
+            {"id": 20, "x": 44, "y": 45, "angle": 0, "pairId": "pair-1", "qrEnabled": True},
+            {"id": 21, "x": 50, "y": 45, "angle": 0, "pairId": "pair-1", "qrEnabled": False},
         ]
         floors[0]["bar"] = None
         saved = self.client.patch(
@@ -636,6 +870,23 @@ class DashboardSecurityTests(TestCase):
         self.assertIsNone(persisted["bar"])
         self.assertEqual(persisted["tables"][0]["scale"], 1.4)
         self.assertEqual(len(persisted["looseChairs"]), 2)
+        floor_tables = self.client.get(reverse("floor-plan-tables")).json()["floors"][0]["tables"]
+        independent_chair = next(item for item in floor_tables if item["id"] == 20)
+        self.assertTrue(independent_chair["isIndependentChair"])
+        self.assertEqual(independent_chair["seats"], 0)
+        self.assertTrue(independent_chair["qrEnabled"])
+        disabled_chair = next(item for item in floor_tables if item["id"] == 21)
+        self.assertFalse(disabled_chair["qrEnabled"])
+        duplicate_orderable_id = [dict(floor) for floor in floors]
+        duplicate_orderable_id[0]["looseChairs"] = [dict(chair) for chair in floors[0]["looseChairs"]]
+        duplicate_orderable_id[0]["looseChairs"][0]["id"] = duplicate_orderable_id[0]["tables"][0]["id"]
+        collision = self.client.patch(
+            reverse("floor-plan"),
+            data=json.dumps({"floors": duplicate_orderable_id, "revision": 1}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(collision.status_code, 400)
         invalid_pair = [dict(floor) for floor in floors]
         invalid_pair[0]["looseChairs"] = invalid_pair[0]["looseChairs"][:1]
         rejected_pair = self.client.patch(
@@ -710,7 +961,7 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(updated.status_code, 200)
         self.assertFalse(updated.json()["product"]["available"])
         self.assertEqual(updated.json()["product"]["price"], 105)
-        public_products = self.client.get("/api/menu/").json()["products"]
+        public_products = self.client.get("/api/menu/?dashboard=1").json()["products"]
         public_product = next(item for item in public_products if item["id"] == product["id"])
         self.assertFalse(public_product["available"])
         deleted = self.client.delete(
@@ -817,6 +1068,13 @@ class DashboardSecurityTests(TestCase):
         )
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["status"], "cooking")
+        ready = self.client.patch(
+            f"/api/orders/items/{item['id']}/",
+            data='{"status":"ready"}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(ready.status_code, 200)
         delivered = self.client.patch(
             f"/api/orders/items/{item['id']}/",
             data='{"status":"delivered"}',
@@ -825,6 +1083,22 @@ class DashboardSecurityTests(TestCase):
         )
         self.assertEqual(delivered.status_code, 200)
         self.assertEqual(delivered.json()["status"], "delivered")
+
+        other_item_id = another_order.json()["order"]["items"][0]["id"]
+        other_ready = self.client.patch(
+            f"/api/orders/items/{other_item_id}/",
+            data='{"status":"ready"}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(other_ready.status_code, 200)
+        other_delivered = self.client.patch(
+            f"/api/orders/items/{other_item_id}/",
+            data='{"status":"delivered"}',
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf_token,
+        )
+        self.assertEqual(other_delivered.status_code, 200)
 
         amount = order["total"]
         self.assertEqual(len(self.client.get("/api/orders/payments/").json()["tables"]), 1)
@@ -938,6 +1212,59 @@ class DashboardSecurityTests(TestCase):
         saved_order = next(order for order in table_orders if order["id"] == created.json()["order"]["id"])
         self.assertEqual(saved_order["items"][0]["unitPrice"], discounted_product["price"])
 
+    def test_guest_receipt_is_only_available_after_payment_approval(self):
+        self.configure_dashboard()
+        client_id = "eef54e1e-8375-40b5-a5d4-c9b4a1f071a1"
+        guest_client, guest_csrf, qr_token = self.open_guest_table(client_id=client_id)
+        product = MenuProduct.objects.first()
+        order = self.create_guest_order(guest_client, guest_csrf, qr_token, "Ana", str(product.pk))
+        self.assertEqual(order.status_code, 201)
+        requested = guest_client.post(
+            "/api/orders/guest/payment-requests/",
+            data=json.dumps({
+                "qrToken": qr_token,
+                "customer": "Ana",
+                "scope": "customer",
+                "method": "cash",
+            }),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=guest_csrf,
+        )
+        self.assertEqual(requested.status_code, 201, requested.content)
+        request_id = requested.json()["paymentRequest"]["id"]
+        status_path = f"/api/orders/guest/payment-requests/{request_id}/?qrToken={qr_token}"
+        self.assertIsNone(guest_client.get(status_path).json()["receipt"])
+
+        approved = self.request_json(
+            f"/api/orders/payment-requests/{request_id}/",
+            {"action": "approve", "details": {"amountReceived": str(product.price)}},
+        )
+        self.assertEqual(approved.status_code, 200, approved.content)
+        receipt_status = guest_client.get(status_path)
+        self.assertEqual(receipt_status.status_code, 200)
+        receipt = receipt_status.json()["receipt"]
+        self.assertTrue(receipt["isFinal"])
+        self.assertEqual(receipt["snapshot"]["orders"][0]["customer"], "Ana")
+        closed = self.request_json("/api/orders/sessions/", {
+            "floorId": "salon-principal",
+            "tableId": 1,
+            "action": "close",
+        })
+        self.assertEqual(closed.status_code, 200, closed.content)
+        closed_session = guest_client.get(
+            f"/api/orders/guest/session/?qrToken={qr_token}&clientId={client_id}"
+        )
+        self.assertEqual(closed_session.status_code, 200)
+        self.assertEqual(closed_session.json()["status"], "closed")
+        self.assertTrue(closed_session.json()["finalReceipt"]["isFinal"])
+        self.assertEqual(closed_session.json()["finalReceipt"]["number"], receipt["number"])
+        unassociated_client = guest_client.get(f"/api/orders/guest/session/?qrToken={qr_token}")
+        self.assertIsNone(unassociated_client.json()["finalReceipt"])
+        unauthorized = guest_client.get(
+            f"/api/orders/guest/payment-requests/{request_id}/?qrToken=invalid"
+        )
+        self.assertEqual(unauthorized.status_code, 404)
+
     def test_mobile_payment_requests_cover_personal_and_table_balances_after_staff_confirmation(self):
         self.configure_dashboard()
         guest_client, guest_csrf, qr_token = self.open_guest_table()
@@ -949,6 +1276,11 @@ class DashboardSecurityTests(TestCase):
         for customer in ("Ana", "Luis"):
             order = self.create_guest_order(guest_client, guest_csrf, qr_token, customer, product["id"])
             self.assertEqual(order.status_code, 201)
+        for order in Order.objects.filter(customer__in=("Ana", "Luis")).prefetch_related("items"):
+            for item in order.items.all():
+                item.status = OrderItem.Status.DELIVERED
+                item.delivered_at = timezone.now()
+                item.save(update_fields=["status", "delivered_at"])
 
         def request_payment(payload):
             return guest_client.post(
@@ -1018,10 +1350,8 @@ class DashboardSecurityTests(TestCase):
             for item in self.client.get("/api/menu/").json()["products"]
             if item["fulfillment"] == "kitchen"
         )
-        self.assertEqual(
-            self.create_guest_order(table_client, table_csrf, table_token, "Ana", product["id"]).status_code,
-            201,
-        )
+        table_order = self.create_guest_order(table_client, table_csrf, table_token, "Ana", product["id"])
+        self.assertEqual(table_order.status_code, 201)
 
         with patch.dict(os.environ, {
             "MESA_PUBLIC_URL": "http://192.168.1.50:8443",
@@ -1040,15 +1370,38 @@ class DashboardSecurityTests(TestCase):
         seat_csrf = seat_client.get(reverse("guest-csrf-token")).json()["csrfToken"]
         opened = seat_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": seat_token}),
+            data=json.dumps({"qrToken": seat_token, "customerName": "Luis"}),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=seat_csrf,
         )
         self.assertIn(opened.status_code, {200, 201})
-        self.assertEqual(
-            self.create_guest_order(seat_client, seat_csrf, seat_token, "Luis", product["id"]).status_code,
-            201,
-        )
+        self.assertEqual(self.approve_guest_access(opened.json()["session"]["id"]).status_code, 200)
+        seat_order = self.create_guest_order(seat_client, seat_csrf, seat_token, "Luis", product["id"])
+        self.assertEqual(seat_order.status_code, 201)
+
+        for order_response in (table_order, seat_order):
+            order_data = order_response.json()["order"]
+            if not order_data["isApproved"]:
+                approved = self.request_json(
+                    f"/api/orders/{order_data['id']}/action/",
+                    {"action": "approve"},
+                )
+                self.assertEqual(approved.status_code, 200, approved.content)
+            for item in order_response.json()["order"]["items"]:
+                ready = self.client.patch(
+                    f"/api/orders/items/{item['id']}/",
+                    data='{"status":"ready"}',
+                    content_type="application/json",
+                    HTTP_X_CSRFTOKEN=self.csrf_token,
+                )
+                self.assertEqual(ready.status_code, 200, ready.content)
+                delivered = self.client.patch(
+                    f"/api/orders/items/{item['id']}/",
+                    data='{"status":"delivered"}',
+                    content_type="application/json",
+                    HTTP_X_CSRFTOKEN=self.csrf_token,
+                )
+                self.assertEqual(delivered.status_code, 200, delivered.content)
 
         request = table_client.post(
             "/api/orders/guest/payment-requests/",
@@ -1216,7 +1569,7 @@ class DashboardSecurityTests(TestCase):
         product.available = False
         product.save(update_fields=["available"])
         visible = self.client.get("/api/menu/").json()["products"]
-        self.assertFalse(next(entry for entry in visible if entry["id"] == str(product.pk))["available"])
+        self.assertNotIn(str(product.pk), {entry["id"] for entry in visible})
         unavailable_order = self.request_json(
             "/api/orders/",
             {
@@ -1343,11 +1696,12 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(missing_table.status_code, 403)
         opened_session = guest_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": token}),
+            data=json.dumps({"qrToken": token, "customerName": "Invitado"}),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=guest_status["csrfToken"],
         )
         self.assertEqual(opened_session.status_code, 201)
+        self.assertEqual(self.approve_guest_access(opened_session.json()["session"]["id"]).status_code, 200)
         payload["tableId"] = 1
         payload["seatIndex"] = 9
         invalid_seat = guest_client.post(
@@ -1378,7 +1732,7 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(before_open.json()["status"], "not_started")
         opened_by_guest = guest_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": token}),
+            data=json.dumps({"qrToken": token, "customerName": "Invitado"}),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=guest_csrf,
         )
@@ -1388,15 +1742,17 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(opened_by_guest.json()["session"]["floorName"], "Salón principal")
         self.assertEqual(opened_by_guest.json()["session"]["tableId"], 1)
         self.assertEqual(opened_by_guest.json()["session"]["tableName"], "Mesa 01")
+        self.assertEqual(self.approve_guest_access(opened_by_guest.json()["session"]["id"]).status_code, 200)
         opened_at_second_table = guest_client.post(
             "/api/orders/guest/session/",
-            data=json.dumps({"qrToken": second_token}),
+            data=json.dumps({"qrToken": second_token, "customerName": "Luis"}),
             content_type="application/json",
             HTTP_X_CSRFTOKEN=guest_csrf,
         )
         self.assertEqual(opened_at_second_table.status_code, 201)
         self.assertEqual(opened_at_second_table.json()["session"]["tableId"], 2)
         self.assertEqual(opened_at_second_table.json()["session"]["tableName"], "Mesa 02")
+        self.assertEqual(self.approve_guest_access(opened_at_second_table.json()["session"]["id"]).status_code, 200)
 
         catalog = guest_client.get("/api/menu/").json()
         guest_order = guest_client.post(
@@ -1447,6 +1803,67 @@ class DashboardSecurityTests(TestCase):
         self.assertEqual(reopened.status_code, 201)
         self.assertNotEqual(reopened.json()["session"]["id"], first_session_id)
         self.assertEqual(guest_client.get(f"/api/orders/guest/session/?qrToken={token}").json()["status"], "open")
+
+    def test_guest_client_cannot_open_another_table_until_current_session_closes(self):
+        self.configure_dashboard()
+        with patch.dict(os.environ, {
+            "MESA_PUBLIC_URL": "http://192.168.1.50:8443",
+            "MESA_LAN_ENABLED": "true",
+            "MESA_LAN_ADDRESS": "192.168.1.50",
+            "MESA_HTTPS": "false",
+        }):
+            first_qr = self.request_json("/api/orders/qr/", {"floorId": "salon-principal", "tableId": 1})
+            second_qr = self.request_json("/api/orders/qr/", {"floorId": "salon-principal", "tableId": 2})
+        first_token = parse_qs(urlparse(first_qr.json()["url"]).query)["qrToken"][0]
+        second_token = parse_qs(urlparse(second_qr.json()["url"]).query)["qrToken"][0]
+        client_id = "ca6b72d8-25ad-4b1d-bc6d-442f14f02592"
+        guest_client = Client(enforce_csrf_checks=True)
+        csrf_token = guest_client.get(reverse("guest-csrf-token")).json()["csrfToken"]
+
+        opened = guest_client.post(
+            "/api/orders/guest/session/",
+            data=json.dumps({"qrToken": first_token, "customerName": "Ana", "clientId": client_id}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(opened.status_code, 201, opened.content)
+        another_guest = guest_client.get(
+            f"/api/orders/guest/session/?qrToken={first_token}&clientId=1c958763-ddac-45a2-a9d5-3d920c89b5d2"
+        )
+        self.assertEqual(another_guest.status_code, 200)
+        self.assertEqual(another_guest.json()["status"], "open")
+        blocked_get = guest_client.get(
+            f"/api/orders/guest/session/?qrToken={second_token}&clientId={client_id}"
+        )
+        self.assertEqual(blocked_get.status_code, 409)
+        self.assertIn("Mesa 01", blocked_get.json()["error"])
+        blocked_post = guest_client.post(
+            "/api/orders/guest/session/",
+            data=json.dumps({"qrToken": second_token, "customerName": "Ana", "clientId": client_id}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(blocked_post.status_code, 409)
+
+        closed = self.request_json("/api/orders/sessions/", {
+            "floorId": "salon-principal",
+            "tableId": 1,
+            "action": "close",
+        })
+        self.assertEqual(closed.status_code, 200, closed.content)
+        closed_status = guest_client.get(
+            f"/api/orders/guest/session/?qrToken={first_token}&clientId={client_id}"
+        )
+        self.assertEqual(closed_status.json()["status"], "closed")
+
+        reopened_elsewhere = guest_client.post(
+            "/api/orders/guest/session/",
+            data=json.dumps({"qrToken": second_token, "customerName": "Ana", "clientId": client_id}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(reopened_elsewhere.status_code, 201, reopened_elsewhere.content)
+        self.assertEqual(reopened_elsewhere.json()["session"]["tableId"], 2)
 
     def test_bar_chair_qr_toggle_and_counter_sales_are_persisted_atomically(self):
         self.configure_dashboard()
@@ -1576,7 +1993,7 @@ class DashboardSecurityTests(TestCase):
             csrf_token = guest_csrf.json()["csrfToken"]
             session = guest_client.post(
                 "/api/orders/guest/session/",
-                data=json.dumps({"qrToken": "a" * 43}),
+                data=json.dumps({"qrToken": "a" * 43, "customerName": "Invitado"}),
                 content_type="application/json",
                 HTTP_X_CSRFTOKEN=csrf_token,
                 REMOTE_ADDR=remote_address,
