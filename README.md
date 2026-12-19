@@ -92,6 +92,8 @@ de confianza. La contraseña inicial se configura desde el navegador de esa comp
 
 El puerto LAN se conserva entre inicios. Tras actualizar desde una versión que cambiaba el puerto,
 genera de nuevo los QR impresos una sola vez; los anteriores apuntan al puerto que usaba esa versión.
+Después de actualizar Mesa, reinícialo para cargar el servidor y las migraciones, y recarga el
+panel y el menú QR en los dispositivos conectados.
 
 Para instalar la PWA en otros dispositivos, publica Mesa detrás de HTTPS con un dominio y un
 certificado público confiable. No expongas directamente el panel a Internet.
@@ -132,8 +134,10 @@ significado mediante etiquetas accesibles y permanecen visibles con movimiento r
 
 La campana del panel muestra pedidos, productos listos, llamadas al mesero, solicitudes de cobro
 y solicitudes de acceso según los permisos de la cuenta. Usa **Activar sonido y avisos** para
-habilitar sonidos y voz en la pestaña y solicitar permiso al navegador; cada tipo tiene un sonido
-distinto. La voz anuncia avisos nuevos y requiere una voz local en español instalada en el
+habilitar sonidos y solicitar permiso al navegador; cada tipo tiene un sonido distinto.
+**Activar avisos hablados** y **Desactivar avisos hablados** controlan la voz por separado sin
+silenciar los sonidos ni las notificaciones. Estas opciones se aplican a la pestaña actual.
+La voz anuncia avisos nuevos y requiere una voz local en español instalada en el
 dispositivo; no utiliza voces remotas. El instalador Windows y el instalador de entorno intentan
 instalar Texto a voz en español desde Windows Update cuando falta una voz SAPI. Requiere Internet,
 permisos de administrador y, en ocasiones, reiniciar Windows. La instalación puede omitirse si ya
@@ -209,6 +213,8 @@ sin crear cuentas, agrega `--products-only`. Las ventas demo se muestran en Aná
 «Incluir ventas ficticias de evaluación».
 El menú público oculta productos desactivados y el plano nuevo incluye cuatro sillas de bar con QR.
 La paleta de negocio ofrece diez colores semánticos por modo, con vista previa en vivo.
+En **Datos del negocio → Apariencia** se puede activar o desactivar Liquid Glass en el POS;
+la preferencia se comparte con los demás dispositivos y respeta el movimiento reducido.
 
 ## Flujos diseñados
 
@@ -218,7 +224,9 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
   semanal. Cada producto puede tener un límite opcional de unidades por día. Mesa reserva las
   unidades al registrar el pedido, las devuelve si se anula o rechaza y reinicia el cupo con la
   fecha local de Costa Rica. Al agotarse, el menú lo marca «Agotado hoy» y el servidor impide
-  agregarlo a nuevos pedidos. El precio aplicado se guarda en cada pedido para conservar el historial.
+  agregarlo a nuevos pedidos. Cada producto puede tener un código opcional y único de hasta
+  12 caracteres; se guarda en mayúsculas y permite buscarlo desde Menú y POS. El precio aplicado
+  se guarda en cada pedido para conservar el historial.
 - La tienda de delivery está separada del menú QR en `/tienda`; el portal de repartidores está en
   `/repartidor` y la administración en Delivery. Los pedidos calculan la tarifa por ruta con
   OpenRouteService, reservan el cupo diario y se pagan al recibir en efectivo o SINPE, con
@@ -231,7 +239,8 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
   comensal y silla. El carrito móvil muestra sus productos aunque la sesión todavía no esté abierta;
   para enviar el pedido se necesita escanear el QR válido de la mesa. Todos los pedidos se registran
   en el panel administrativo para confirmar su entrega. La pestaña POS ofrece el cobro de mostrador
-  con búsqueda, filtros por categoría y una orden editable; también sigue disponible en Cobros.
+  con búsqueda, filtros por categoría y una orden editable; también sigue disponible en el panel
+  de cobro accesible desde Pedidos. La configuración de QR está dentro de **Plano del salón**.
   Permite registrar efectivo, SINPE Móvil o tarjeta junto con el pedido en una operación
   atómica. La calculadora de efectivo está integrada en el cobro. En mostrador, SINPE y tarjeta solo
   registran el método: el personal debe confirmar el pago en SINPE o el datáfono antes de cobrar;
@@ -240,6 +249,9 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
 - Proveedores permite registrar y editar nombre, teléfono, correo y notas. En Insumos se pueden
   vincular varios proveedores a cada insumo; se requieren permisos para administrar inventario y
   consultar proveedores. Los movimientos de compra conservan su nota libre.
+- Al registrar un insumo se abre un formulario con su unidad, el nivel de aviso de existencias
+  utilizables, proveedores opcionales y una compra inicial opcional con fecha de vencimiento.
+  Con nivel cero, el aviso aparece cuando se agota el saldo utilizable.
 - Cada compra de insumos admite una fecha de vencimiento opcional, editable por lote. El saldo
   anterior se conserva como lote sin fecha hasta que se indique. Inicio y la campana muestran
   insumos bajos y lotes por vencer a 7 días, 3 días y el día del vencimiento, además de vencidos.

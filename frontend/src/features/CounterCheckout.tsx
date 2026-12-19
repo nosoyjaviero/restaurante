@@ -50,6 +50,7 @@ function CounterCheckout({ csrfToken, canCheckout, canManageCash, categories, pr
       && (activeCategory === "all" || product.categoryId === activeCategory) && (
       !value
       || product.name.toLocaleLowerCase("es").includes(value)
+      || (product.code ?? "").toLocaleLowerCase("es").includes(value)
       || categories.find((category) => category.id === product.categoryId)?.name.toLocaleLowerCase("es").includes(value)
     ));
   }, [activeCategory, categories, products, query, quantities]);
@@ -187,14 +188,14 @@ function CounterCheckout({ csrfToken, canCheckout, canManageCash, categories, pr
     {cartHasUnavailable && <p className="counter-permission-note">Uno o más productos se agotaron hoy. Quita esas unidades antes de cobrar.</p>}
     {!canCheckout ? <p className="counter-permission-note">Necesitas permisos para administrar pedidos y pagos para cobrar ventas de mostrador.</p> : <form className="counter-layout" onSubmit={(event) => { event.preventDefault(); void submitSale(false); }}>
       <section className="counter-menu-panel" aria-label="Menú para venta">
-        <label className="counter-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar productos..." aria-label="Buscar productos para la venta" /></label>
+        <label className="counter-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nombre o código..." aria-label="Buscar productos para la venta" /></label>
         <div className="counter-categories" aria-label="Filtrar por categoría">
           <button type="button" className={activeCategory === "all" ? "selected" : ""} aria-pressed={activeCategory === "all"} onClick={() => setActiveCategory("all")}>Todo</button>
           {categories.map((category) => <button type="button" key={category.id} className={activeCategory === category.id ? "selected" : ""} aria-pressed={activeCategory === category.id} onClick={() => setActiveCategory(category.id)}>{category.name}</button>)}
         </div>
         <div className="counter-product-grid">{filteredProducts.map((product) => <button type="button" key={product.id} className="counter-product" disabled={!isProductOrderable(product) || (quantities[product.id] ?? 0) >= 30} onClick={() => updateQuantity(product.id, 1)} aria-label={`Agregar ${product.name}`}>
           <span className="counter-product-image">{product.imageUrl ? <img src={product.imageUrl} alt="" /> : product.emoji}</span>
-          <span className="counter-product-info"><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}</small>{!isProductOrderable(product) && <small className="unavailable-note">No disponible</small>}<b>{formatMoney(product.price)}</b></span>
+          <span className="counter-product-info"><strong>{product.name}</strong><small>{categories.find((category) => category.id === product.categoryId)?.name}{product.code ? ` · ${product.code}` : ""}</small>{!isProductOrderable(product) && <small className="unavailable-note">No disponible</small>}<b>{formatMoney(product.price)}</b></span>
           {(quantities[product.id] ?? 0) > 0 && <span className="counter-product-count">{quantities[product.id]}</span>}
         </button>)}
         {!filteredProducts.length && <p className="floor-empty-state">No hay productos disponibles con esa búsqueda.</p>}</div>

@@ -18,6 +18,7 @@ type DiscountInput = {
 
 type ProductInput = {
   name: string;
+  code: string;
   description: string;
   categoryId: string;
   price: number;
@@ -74,6 +75,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
   const [search, setSearch] = useState("");
   const [categoryName, setCategoryName] = useState("");
   const [productName, setProductName] = useState("");
+  const [productCode, setProductCode] = useState("");
   const [productDescription, setProductDescription] = useState("");
   const [productPrice, setProductPrice] = useState("");
   const [productDailyLimit, setProductDailyLimit] = useState("");
@@ -114,7 +116,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
     return products.filter((product) => {
       const category = categories.find((item) => item.id === product.categoryId)?.name ?? "";
       const matchesCategory = activeCategory === "all" || product.categoryId === activeCategory;
-      const matchesSearch = !query || `${product.name} ${product.description} ${category}`.toLocaleLowerCase("es").includes(query);
+      const matchesSearch = !query || `${product.name} ${product.code} ${product.description} ${category}`.toLocaleLowerCase("es").includes(query);
       return matchesCategory && matchesSearch;
     });
   }, [activeCategory, categories, products, search]);
@@ -136,6 +138,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
   const resetProductForm = () => {
     setEditingProduct(null);
     setProductName("");
+    setProductCode("");
     setProductDescription("");
     setProductPrice("");
     setProductDailyLimit("");
@@ -150,6 +153,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
   const editProduct = (product: MenuProduct) => {
     setEditingProduct(product);
     setProductName(product.name);
+    setProductCode(product.code);
     setProductDescription(product.description);
     setProductPrice((product.basePrice ?? product.price).toFixed(2));
     setProductDailyLimit(product.dailyLimit == null ? "" : String(product.dailyLimit));
@@ -181,6 +185,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
     }
     const product: ProductInput = {
       name: productName.trim(),
+      code: productCode.trim(),
       description: productDescription.trim(),
       categoryId: productCategory,
       price,
@@ -282,7 +287,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
       <div className="menu-toolbar">
         <label className="menu-search">
           <Search size={17} />
-          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por producto o categoría..." aria-label="Buscar productos" />
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por nombre, código o categoría..." aria-label="Buscar productos" />
           {search && <button type="button" onClick={() => setSearch("")} aria-label="Limpiar búsqueda">×</button>}
         </label>
         {canManage && <button className="button button-dark" onClick={() => { resetProductForm(); setShowProductForm((open) => !open); }}><Plus size={16} /> Nuevo producto</button>}
@@ -309,6 +314,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
           <div className="product-create-heading"><div><strong id={editingProduct ? "product-edit-title" : undefined}>{editingProduct ? "Editar producto" : "Agregar un producto"}</strong><span>Define lo que verá el cliente y si se prepara en cocina o se entrega directamente.</span></div><button type="button" className="icon-button" onClick={() => { setShowProductForm(false); resetProductForm(); }} aria-label="Cerrar formulario">×</button></div>
           <div className="product-form-fields">
             <label>Nombre<input autoFocus value={productName} onChange={(event) => setProductName(event.target.value)} placeholder="Ej. Ravioles de ricotta" required /></label>
+            <label>Código (opcional)<input value={productCode} onChange={(event) => setProductCode(event.target.value)} maxLength={12} placeholder="Ej. PL-01" /><small>Hasta 12 caracteres; no se puede repetir.</small></label>
             <label>Categoría<select value={productCategory} onChange={(event) => setProductCategory(event.target.value)} required>{categories.map((category) => <option value={category.id} key={category.id}>{category.name}</option>)}</select></label>
             <label>Precio<input type="number" min="0.01" step="0.01" value={productPrice} onChange={(event) => setProductPrice(event.target.value)} placeholder="0.00" required /></label>
             <label className="product-daily-limit-field">Límite diario (unidades)<input type="number" min="1" max="1000000" step="1" value={productDailyLimit} onChange={(event) => setProductDailyLimit(event.target.value)} placeholder="Sin límite" /><small>Unidades máximas para vender hoy. Déjalo vacío si no quieres limitarlo.</small></label>
@@ -384,6 +390,7 @@ function MenuManagement({ categories, products, ingredients, onAddCategory, onAd
             <div className="catalog-card-body">
               <span className="catalog-category">{categories.find((item) => item.id === product.categoryId)?.name ?? "Sin categoría"} · {product.fulfillment === "waiter" ? "Mesero" : "Cocina"}</span>
               <h3>{product.name}</h3>
+              {product.code && <span className="product-inventory-summary">Código: {product.code}</span>}
               <p>{product.description || "Agrega una descripción para tus clientes."}</p>
               <div className="catalog-card-footer">
                 <strong className={discount?.currentlyActive ? "discount-price" : ""}>{formatMoney(product.price)}{discount?.currentlyActive && <del>{formatMoney(basePrice)}</del>}</strong>

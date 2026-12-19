@@ -44,6 +44,7 @@ class BusinessProfile(models.Model):
     )
     receipt_footer = models.CharField(max_length=240, blank=True)
     theme_palette = models.JSONField(default=dict, blank=True)
+    pos_liquid_glass = models.BooleanField(default=True)
     require_guest_order_approval = models.BooleanField(default=True)
     require_card_request_details = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)

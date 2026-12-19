@@ -1,5 +1,5 @@
-const CACHE_NAME = "mesa-shell-v4";
-const APP_SHELL = ["/", "/manifest.webmanifest", "/icons/mesa.svg", "/assets/app.js", "/assets/index.css"];
+const CACHE_NAME = "mesa-shell-v5";
+const APP_SHELL = ["/menu/", "/manifest.webmanifest", "/icons/mesa.svg", "/assets/app.js", "/assets/index.css"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -36,7 +36,9 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(async () => (await caches.match(event.request.mode === "navigate" ? "/" : event.request)) ?? Response.error()),
+        .catch(async () => (await caches.match(event.request.mode === "navigate" ? "/" : event.request))
+          ?? (event.request.mode === "navigate" ? await caches.match("/menu/") : undefined)
+          ?? Response.error()),
     );
     return;
   }

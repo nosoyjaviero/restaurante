@@ -54,6 +54,7 @@ export type ProductRecipeLine = {
 export type MenuProduct = {
   id: string;
   name: string;
+  code: string;
   categoryId: string;
   description: string;
   price: number;
@@ -287,12 +288,12 @@ export const initialCategories: MenuCategory[] = [
 ];
 
 export const initialProducts: MenuProduct[] = [
-  { id: "pasta", name: "Pasta al pomodoro", categoryId: "principales", description: "Tomates frescos, albahaca y parmesano.", price: 189, emoji: "🍝", available: true },
-  { id: "tostada", name: "Tostada de aguacate", categoryId: "entradas", description: "Masa madre, aguacate y huevo pochado.", price: 145, emoji: "🥑", available: true },
-  { id: "croissant", name: "Croissant de almendra", categoryId: "postres", description: "Hojaldre de mantequilla, recién horneado.", price: 95, emoji: "🥐", available: true },
-  { id: "limonada", name: "Limonada de la casa", categoryId: "bebidas", description: "Limón natural, hierbabuena y hielo.", price: 68, emoji: "🍋", available: true },
-  { id: "ensalada", name: "Ensalada de temporada", categoryId: "entradas", description: "Hojas frescas, fruta y vinagreta cítrica.", price: 155, emoji: "🥗", available: true },
-  { id: "tarta", name: "Tarta de limón", categoryId: "postres", description: "Crema de limón y base crujiente.", price: 88, emoji: "🍰", available: false },
+  { id: "pasta", code: "", name: "Pasta al pomodoro", categoryId: "principales", description: "Tomates frescos, albahaca y parmesano.", price: 189, emoji: "🍝", available: true },
+  { id: "tostada", code: "", name: "Tostada de aguacate", categoryId: "entradas", description: "Masa madre, aguacate y huevo pochado.", price: 145, emoji: "🥑", available: true },
+  { id: "croissant", code: "", name: "Croissant de almendra", categoryId: "postres", description: "Hojaldre de mantequilla, recién horneado.", price: 95, emoji: "🥐", available: true },
+  { id: "limonada", code: "", name: "Limonada de la casa", categoryId: "bebidas", description: "Limón natural, hierbabuena y hielo.", price: 68, emoji: "🍋", available: true },
+  { id: "ensalada", code: "", name: "Ensalada de temporada", categoryId: "entradas", description: "Hojas frescas, fruta y vinagreta cítrica.", price: 155, emoji: "🥗", available: true },
+  { id: "tarta", code: "", name: "Tarta de limón", categoryId: "postres", description: "Crema de limón y base crujiente.", price: 88, emoji: "🍰", available: false },
 ];
 
 export const initialOrders: GuestOrder[] = [

@@ -39,6 +39,7 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioError, setAudioError] = useState("");
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [voiceLoading, setVoiceLoading] = useState(false);
   const [voiceError, setVoiceError] = useState("");
   const [browserStatus, setBrowserStatus] = useState<NotificationPermission | "unsupported">(
     () => "Notification" in window && window.isSecureContext ? Notification.permission : "unsupported",
@@ -222,7 +223,6 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
 
   const enableAlerts = () => {
     setAudioError("");
-    setVoiceError("");
     setBrowserError("");
     try {
       const context = audio.current ?? new AudioContext();
@@ -233,10 +233,20 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
     } catch (error) {
       setAudioError(error instanceof Error ? `No se pudo activar el sonido: ${error.message}` : "El navegador no admite sonido.");
     }
+    if (browserStatus === "default") {
+      void Notification.requestPermission().then(setBrowserStatus).catch((error: unknown) => {
+        setBrowserError(error instanceof Error ? `No se pudo solicitar el permiso: ${error.message}` : "No se pudo solicitar el permiso.");
+      });
+    }
+  };
+
+  const enableVoice = () => {
+    setVoiceError("");
     if ("speechSynthesis" in window && "SpeechSynthesisUtterance" in window) {
       cancelVoiceWait.current?.();
       voiceActive.current = false;
       setVoiceEnabled(false);
+      setVoiceLoading(true);
       const synthesizer = window.speechSynthesis;
       const cleanup = () => {
         window.clearTimeout(timer);
@@ -247,12 +257,14 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
         if (!synthesizer.getVoices().some((voice) => voice.localService && /^es(?:[-_]|$)/i.test(voice.lang))) return;
         cleanup();
         voiceActive.current = true;
+        setVoiceLoading(false);
         setVoiceEnabled(true);
         setVoiceError("");
         speak("Avisos hablados activados.");
       };
       const timer = window.setTimeout(() => {
         cleanup();
+        setVoiceLoading(false);
         setVoiceEnabled(false);
         voiceActive.current = false;
         setVoiceError("El navegador no encontró una voz local en español. Reinícialo y vuelve a probar. En Windows instala Texto a voz desde Hora e idioma; en macOS descarga una voz en Accesibilidad > Contenido hablado; en Linux instala Speech Dispatcher y eSpeak NG.");
@@ -263,20 +275,21 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
     } else {
       setVoiceError("Este navegador no admite avisos hablados.");
     }
-    if (browserStatus === "default") {
-      void Notification.requestPermission().then(setBrowserStatus).catch((error: unknown) => {
-        setBrowserError(error instanceof Error ? `No se pudo solicitar el permiso: ${error.message}` : "No se pudo solicitar el permiso.");
-      });
-    }
+  };
+
+  const disableVoice = () => {
+    cancelVoiceWait.current?.();
+    voiceActive.current = false;
+    setVoiceLoading(false);
+    setVoiceEnabled(false);
+    setVoiceError("");
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   };
 
   const disableSound = () => {
-    cancelVoiceWait.current?.();
     audioActive.current = false;
     setAudioEnabled(false);
-    voiceActive.current = false;
-    setVoiceEnabled(false);
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    setAudioError("");
     if (audio.current) void audio.current.suspend().catch((error: unknown) => {
       setAudioError(error instanceof Error ? `No se pudo pausar el sonido: ${error.message}` : "No se pudo pausar el sonido.");
     });
@@ -290,9 +303,10 @@ function NotificationsBell({ csrfToken, permissions, orders, ordersReady, floors
     <section className="notification-panel" id="notification-panel" aria-label="Notificaciones" hidden={!open}>
       <header><div><h2>Notificaciones</h2><p>{unread.size} sin leer · {all.length} activas</p></div><button type="button" onClick={() => setUnread(new Set())} disabled={!unread.size}>Marcar leídas</button></header>
       <div className="notification-permissions">
-        <button type="button" className="button button-light" onClick={enableAlerts}><Volume2 size={15} /> {audioEnabled || voiceEnabled ? "Probar voz y sonido" : "Activar voz, sonido y avisos"}</button>
-        {(audioEnabled || voiceEnabled) && <button type="button" className="notification-mute" onClick={disableSound}>Desactivar voz y sonido</button>}
-        <small>{voiceEnabled ? "Avisos hablados activos en esta pestaña con una voz local." : "Activa la voz y el sonido para escuchar los avisos nuevos."} {browserStatus === "granted" ? "Avisos del navegador activos en segundo plano." : browserStatus === "denied" ? "Avisos del navegador bloqueados; cambia el permiso en el navegador." : browserStatus === "unsupported" ? "Avisos del navegador no disponibles; usa HTTPS o localhost." : "Se solicitará permiso para avisos del navegador."}</small>
+        <button type="button" className="button button-light" onClick={enableAlerts}><Volume2 size={15} /> {audioEnabled ? "Probar sonido" : "Activar sonido y avisos"}</button>
+        {audioEnabled && <button type="button" className="notification-mute" onClick={disableSound}>Desactivar sonido</button>}
+        <button type="button" className="notification-mute" onClick={voiceEnabled || voiceLoading ? disableVoice : enableVoice}>{voiceLoading ? "Cancelar activación de voz" : voiceEnabled ? "Desactivar avisos hablados" : "Activar avisos hablados"}</button>
+        <small>{voiceEnabled ? "Avisos hablados activos en esta pestaña con una voz local." : voiceLoading ? "Buscando una voz local en español." : "Avisos hablados desactivados en esta pestaña."} {browserStatus === "granted" ? "Avisos del navegador activos en segundo plano." : browserStatus === "denied" ? "Avisos del navegador bloqueados; cambia el permiso en el navegador." : browserStatus === "unsupported" ? "Avisos del navegador no disponibles; usa HTTPS o localhost." : "Al activar el sonido se solicitará permiso para avisos del navegador."}</small>
         {(audioError || voiceError || browserError) && <p className="form-error" role="alert">{audioError || voiceError || browserError}</p>}
       </div>
       {syncError && <p className="form-error" role="alert">{syncError}</p>}

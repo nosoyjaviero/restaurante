@@ -130,7 +130,50 @@ class InventoryApiTests(TestCase):
 
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.headers["Content-Type"].startswith("application/json"))
-        self.assertEqual(response.json(), {"ingredients": [], "movements": []})
+        self.assertEqual(response.json(), {"ingredients": [], "movements": [], "supportsCompleteCreation": True})
+
+    def test_create_ingredient_with_suppliers_and_initial_purchase(self):
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label="restaurants", codename="view_purchasing"))
+        self.client.force_login(User.objects.get(pk=self.user.pk))
+        supplier = Supplier.objects.create(name="Mercado")
+        expires_on = (timezone.localdate() + timedelta(days=5)).isoformat()
+        response = self.client.post("/api/menu/inventory/", data=json.dumps({
+            "name": "Queso", "baseUnit": "g", "lowStockThreshold": 100,
+            "supplierIds": [str(supplier.pk)],
+            "initialPurchase": {"quantity": 2, "unit": "kg", "totalCost": 1000, "expiresOn": expires_on, "note": "Entrega"},
+        }), content_type="application/json")
+        self.assertEqual(response.status_code, 201, response.content)
+        ingredient = response.json()["ingredient"]
+        self.assertEqual(ingredient["stock"], 2000)
+        self.assertEqual(ingredient["averageUnitCost"], 0.5)
+        self.assertEqual(ingredient["supplierIds"], [str(supplier.pk)])
+        self.assertEqual(ingredient["batches"][0]["expiresOn"], expires_on)
+        self.assertEqual(InventoryMovement.objects.get().note, "Entrega")
+        self.assertEqual(InventoryBatch.objects.get().remaining_quantity, Decimal("2000"))
+
+    def test_complete_creation_rolls_back_invalid_inputs_and_checks_supplier_permission(self):
+        supplier = Supplier.objects.create(name="Mercado")
+        base = {"name": "Leche", "baseUnit": "ml", "lowStockThreshold": 0}
+        denied = self.client.post("/api/menu/inventory/", data=json.dumps({
+            **base, "supplierIds": [str(supplier.pk)],
+        }), content_type="application/json")
+        self.assertEqual(denied.status_code, 403)
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label="restaurants", codename="view_purchasing"))
+        self.client.force_login(User.objects.get(pk=self.user.pk))
+        for changes in (
+            {"name": ""},
+            {"supplierIds": ["999999"]},
+            {"supplierIds": [str(supplier.pk), str(supplier.pk)]},
+            {"initialPurchase": {"quantity": 2, "unit": "kg", "totalCost": 100}},
+            {"initialPurchase": {"quantity": 2, "unit": "l", "totalCost": 100, "expiresOn": "incorrecto"}},
+            {"initialPurchase": {"quantity": 0, "unit": "l", "totalCost": 100}},
+        ):
+            with self.subTest(changes=changes):
+                response = self.client.post("/api/menu/inventory/", data=json.dumps({**base, **changes}), content_type="application/json")
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertFalse(Ingredient.objects.exists())
+                self.assertFalse(InventoryMovement.objects.exists())
+                self.assertFalse(InventoryBatch.objects.exists())
 
     def test_supplier_crud_and_multiple_ingredient_links(self):
         self.user.user_permissions.add(*Permission.objects.filter(
@@ -328,6 +371,36 @@ class InventoryApiTests(TestCase):
             if item["id"] == response.json()["product"]["id"]
         )
         self.assertEqual(public_product["description"], "Café de altura con leche espumada.")
+
+    def test_product_code_is_optional_unique_and_can_be_edited_or_cleared(self):
+        category = MenuCategory.objects.create(name="Códigos")
+        base = {"name": "Café", "categoryId": str(category.pk), "price": 1200}
+        first = self.client.post("/api/menu/products/", data=json.dumps({**base, "code": " ab-12 "}), content_type="application/json")
+        self.assertEqual(first.status_code, 201, first.content)
+        first_id = first.json()["product"]["id"]
+        self.assertEqual(first.json()["product"]["code"], "AB-12")
+        self.assertEqual(MenuProduct.objects.get(pk=first_id).code, "AB-12")
+        second = self.client.post("/api/menu/products/", data=json.dumps({**base, "name": "Té"}), content_type="application/json")
+        third = self.client.post("/api/menu/products/", data=json.dumps({**base, "name": "Agua", "code": ""}), content_type="application/json")
+        self.assertEqual((second.status_code, third.status_code), (201, 201))
+        second_id = second.json()["product"]["id"]
+        duplicate = self.client.patch(f"/api/menu/products/{second_id}/", data=json.dumps({"code": "ab-12"}), content_type="application/json")
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("código", duplicate.json()["error"])
+        duplicate_create = self.client.post("/api/menu/products/", data=json.dumps({**base, "code": "Ab-12"}), content_type="application/json")
+        self.assertEqual(duplicate_create.status_code, 400)
+        unchanged = self.client.patch(f"/api/menu/products/{first_id}/", data=json.dumps({"code": "ab-12"}), content_type="application/json")
+        self.assertEqual(unchanged.status_code, 200)
+        for invalid in ("x" * 13, "ab\ncd", 12):
+            response = self.client.patch(f"/api/menu/products/{second_id}/", data=json.dumps({"code": invalid}), content_type="application/json")
+            self.assertEqual(response.status_code, 400)
+        cleared = self.client.patch(f"/api/menu/products/{first_id}/", data=json.dumps({"code": ""}), content_type="application/json")
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.json()["product"]["code"], "")
+        reused = self.client.post(f"/api/menu/products/{second_id}/", data={"code": " ab-12 "})
+        self.assertEqual(reused.status_code, 200, reused.content)
+        catalog = self.client.get("/api/menu/?dashboard=1").json()["products"]
+        self.assertEqual(next(item for item in catalog if item["id"] == second_id)["code"], "AB-12")
 
     def test_daily_limit_is_saved_validated_and_exhausted_products_are_unavailable_to_guests(self):
         category = MenuCategory.objects.create(name="Productos con cupo")

@@ -13,7 +13,7 @@ class LanGuestAccessMiddleware:
     def _allowed_from_lan(cls, request):
         path = request.path
         method = request.method
-        if path in cls.guest_paths:
+        if path in cls.guest_paths or path in {"/sw.js", "/manifest.webmanifest"}:
             return method in {"GET", "HEAD"}
         if path.startswith(cls.static_prefixes):
             return method in {"GET", "HEAD"}

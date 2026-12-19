@@ -111,7 +111,7 @@ const defaultSelection = (floor: FloorItem): Selection =>
   floor.tables[0]?.id ?? (floor.bar?.chairs[0] ? `bar-chair:${floor.bar.chairs[0].id}` : floor.looseChairs[0] ? `loose:${floor.looseChairs[0].id}` : "bar");
 
 function FloorPlan({
-  qrMode = false,
+  qrMode: initialQrMode = false,
   editable = true,
   csrfToken,
   orders,
@@ -149,6 +149,7 @@ function FloorPlan({
   onReviewOrderItem: (orderId: string, itemId: string, action: "approve" | "reject", reason: string) => Promise<void>;
   onChangeOrderItemStatus: (orderId: string, itemId: string, status: "delivered") => Promise<void>;
 }) {
+  const [qrMode, setQrMode] = useState(initialQrMode);
   const { formatMoney } = useCurrency();
   const [floors, setFloors] = useState(initialFloors);
   const [activeFloorId, setActiveFloorId] = useState(initialFloors[0].id);
@@ -1240,8 +1241,8 @@ function FloorPlan({
   return (
     <div className="page-content floor-plan-page">
       <div className="page-heading">
-        <div><div className="eyebrow">DISEÑO DEL RESTAURANTE</div><h1>{qrMode ? "Mesas y códigos QR" : "Plano del salón"}</h1><p>{qrMode ? "Configura qué mesa abrirá cada menú digital." : "Agrega pisos y acomoda las mesas, las sillas y el bar."}</p></div>
-        <div className="heading-actions"><span className="save-status"><i /> {saveError || (saving ? "Guardando…" : layoutDirty ? "Cambios pendientes…" : "Distribución guardada")}</span>{editable && <button className="button button-dark" onClick={saveLayoutNow} disabled={!layoutDirty || saving}>Guardar cambios</button>}</div>
+        <div><div className="eyebrow">DISEÑO DEL RESTAURANTE</div><h1>Plano del salón</h1><p>{qrMode ? "Configura qué mesa abrirá cada menú digital." : "Agrega pisos y acomoda las mesas, las sillas y el bar."}</p></div>
+        <div className="heading-actions"><button type="button" className={`button ${qrMode ? "button-dark" : "button-light"}`} aria-pressed={qrMode} onClick={() => setQrMode((current) => !current)}><ScanLine size={15} /> {qrMode ? "Cerrar configuración QR" : "Configurar QR"}</button><span className="save-status"><i /> {saveError || (saving ? "Guardando…" : layoutDirty ? "Cambios pendientes…" : "Distribución guardada")}</span>{editable && <button className="button button-dark" onClick={saveLayoutNow} disabled={!layoutDirty || saving}>Guardar cambios</button>}</div>
       </div>
 
       {qrMode && <section className={`qr-network-status ${qrNetwork?.enabled ? "ready" : "offline"}`} role="status">

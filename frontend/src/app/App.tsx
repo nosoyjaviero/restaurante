@@ -14,7 +14,6 @@ import {
   Menu as MenuIcon,
   Moon,
   Power,
-  QrCode,
   ReceiptText,
   Settings,
   Sun,
@@ -107,7 +106,6 @@ const navigation = [
   { id: "delivery", label: "Delivery", description: "Repartidores y pedidos web", icon: Truck, group: "TRABAJO DIARIO", permission: "manage_orders" },
   { id: "cocina", label: "Cocina", description: "Comandas y preparación", icon: ChefHat, group: "TRABAJO DIARIO", permission: "view_kitchen" },
   { id: "historial", label: "Historial de pedidos", description: "Buscar, editar y anular", icon: History, group: "TRABAJO DIARIO", permission: "view_orders" },
-  { id: "cobros", label: "Cobros", description: "Cuentas y pagos", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_payments" },
   { id: "facturas", label: "Comprobantes", description: "Ventas guardadas", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_payments" },
   { id: "gastos", label: "Gastos", description: "Pagos del negocio", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_expenses" },
   { id: "costos", label: "Costos", description: "Producción y operación", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_expenses" },
@@ -116,7 +114,6 @@ const navigation = [
   { id: "proveedores", label: "Proveedores", description: "Contactos para compras", icon: Truck, group: "CATÁLOGO", permission: "view_purchasing" },
   { id: "analisis-productos", label: "Análisis de productos", description: "Más vendidos y observados", icon: Eye, group: "REPORTES", permission: "view_dashboard" },
   { id: "analisis-ingresos", label: "Análisis de ingresos", description: "Ingresos por período", icon: BarChart3, group: "REPORTES", permission: "view_dashboard" },
-  { id: "qr", label: "Mesas y QR", description: "Accesos de las mesas", icon: QrCode, group: "CONFIGURACIÓN", permission: "view_floorplan" },
   { id: "negocio", label: "Datos del negocio", description: "Perfil y preferencias", icon: Settings, group: "CONFIGURACIÓN", permission: "view_business" },
   { id: "usuarios", label: "Gestión de usuarios", description: "Personal y permisos", icon: Users, group: "CONFIGURACIÓN", permission: "view_staff" },
 ] as const;
@@ -138,7 +135,7 @@ const titles: Record<Section, string> = {
   "analisis-ingresos": "Análisis de ingresos",
   inventario: "Insumos",
   proveedores: "Proveedores",
-  qr: "Mesas y QR",
+  qr: "Plano del salón",
   negocio: "Datos del negocio",
   usuarios: "Gestión de usuarios",
   cliente: "Vista del cliente",
@@ -207,6 +204,7 @@ function AppContent() {
   const [businessLogoUrl, setBusinessLogoUrl] = useState("");
   const [receiptPaperWidth, setReceiptPaperWidth] = useState<"58" | "80" | "a4">("80");
   const [themePalette, setThemePalette] = useState<ThemePalette>(DEFAULT_THEME_PALETTE);
+  const [posLiquidGlass, setPosLiquidGlass] = useState(true);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
       return localStorage.getItem("mesa-theme") === "light" ? "light" : "dark";
@@ -229,7 +227,9 @@ function AppContent() {
   const visibleNavigation = authStatus?.authenticated
     ? navigation.filter((item) => authStatus.permissions.includes(item.permission) && (item.id !== "historial" || authStatus.isOwner))
     : [];
-  const allowedSections = visibleNavigation.map((item) => item.id);
+  const allowedSections: Section[] = visibleNavigation.map((item) => item.id);
+  if (authStatus?.permissions.includes("view_payments")) allowedSections.push("cobros");
+  if (authStatus?.permissions.includes("view_floorplan")) allowedSections.push("qr");
   const hasPermission = (codename: string) => authStatus?.permissions.includes(codename) ?? false;
   const canManageTableSessions = ["manage_floorplan", "manage_orders", "deliver_orders", "manage_payments"].some(hasPermission);
   const permissionsKey = authStatus?.permissions.join(",") ?? "";
@@ -325,21 +325,27 @@ function AppContent() {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/business/branding/")
+    const loadBranding = (initial: boolean) => fetch("/api/business/branding/")
       .then(async (response) => {
         if (!response.ok) throw new Error("No se pudo cargar la marca del restaurante.");
-        return response.json() as Promise<{ name: string; logoUrl: string; receiptPaperWidth: "58" | "80" | "a4"; themePalette?: unknown }>;
+        return response.json() as Promise<{ name: string; logoUrl: string; receiptPaperWidth: "58" | "80" | "a4"; themePalette?: unknown; posLiquidGlass: boolean }>;
       })
       .then((branding) => {
         if (!active) return;
-        setBusinessName(branding.name);
-        setBusinessLogoUrl(branding.logoUrl);
-        setReceiptPaperWidth(branding.receiptPaperWidth);
-        setThemePalette(normalizeThemePalette(branding.themePalette));
-        document.title = branding.name;
+        if (typeof branding.posLiquidGlass !== "boolean") throw new Error("No se pudo leer la apariencia del POS. Actualiza y reinicia Mesa.");
+        setPosLiquidGlass(branding.posLiquidGlass);
+        if (initial) {
+          setBusinessName(branding.name);
+          setBusinessLogoUrl(branding.logoUrl);
+          setReceiptPaperWidth(branding.receiptPaperWidth);
+          setThemePalette(normalizeThemePalette(branding.themePalette));
+          document.title = branding.name;
+        }
       })
       .catch((error: unknown) => console.error("No se pudo cargar la marca del restaurante.", error));
-    return () => { active = false; };
+    void loadBranding(true);
+    const timer = window.setInterval(() => void loadBranding(false), 15_000);
+    return () => { active = false; window.clearInterval(timer); };
   }, []);
 
   useEffect(() => {
@@ -760,7 +766,7 @@ function AppContent() {
     await loadCatalog();
   };
 
-  type ProductInput = { name: string; description: string; categoryId: string; price: number; dailyLimit: number | null; emoji: string; fulfillment: "kitchen" | "waiter"; recipe?: { ingredientId: string; quantity: number }[]; images?: File[]; removeImages?: boolean };
+  type ProductInput = { name: string; code: string; description: string; categoryId: string; price: number; dailyLimit: number | null; emoji: string; fulfillment: "kitchen" | "waiter"; recipe?: { ingredientId: string; quantity: number }[]; images?: File[]; removeImages?: boolean };
   type DiscountInput = {
     kind: "percent" | "amount";
     value: number;
@@ -776,6 +782,7 @@ function AppContent() {
   const productPayload = (product: ProductInput) => {
     const form = new FormData();
     form.set("name", product.name);
+    form.set("code", product.code);
     form.set("description", product.description);
     form.set("categoryId", product.categoryId);
     form.set("price", String(product.price));
@@ -794,7 +801,7 @@ function AppContent() {
       await dashboardUpload("/api/menu/products/", "POST", authStatus.csrfToken, productPayload(product));
     } else {
       await dashboardRequest("/api/menu/products/", "POST", authStatus.csrfToken, {
-        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
+        name: product.name, code: product.code, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
       });
     }
     await loadCatalog();
@@ -806,7 +813,7 @@ function AppContent() {
       await dashboardUpload(`/api/menu/products/${productId}/`, "POST", authStatus.csrfToken, productPayload(product));
     } else {
       await dashboardRequest(`/api/menu/products/${productId}/`, "PATCH", authStatus.csrfToken, {
-        name: product.name, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
+        name: product.name, code: product.code, description: product.description, categoryId: product.categoryId, price: product.price, dailyLimit: product.dailyLimit, emoji: product.emoji, fulfillment: product.fulfillment, recipe: product.recipe,
       });
     }
     await loadCatalog();
@@ -1206,7 +1213,7 @@ function AppContent() {
               <div key={item.id}>
                 {item.group !== previousGroup && <div className="nav-caption">{item.group}</div>}
                 <button
-                  className={`nav-link ${section === item.id ? "active" : ""}`}
+                  className={`nav-link ${section === item.id || (section === "qr" && item.id === "salon") ? "active" : ""}`}
                   onClick={() => setSection(item.id)}
                 >
                   <Icon size={18} strokeWidth={1.8} />
@@ -1261,8 +1268,8 @@ function AppContent() {
                   return <button
                     type="button"
                     key={item.id}
-                    className={`topbar-navigation-item ${section === item.id ? "active" : ""}`}
-                    aria-current={section === item.id ? "page" : undefined}
+                    className={`topbar-navigation-item ${section === item.id || (section === "qr" && item.id === "salon") ? "active" : ""}`}
+                    aria-current={section === item.id || (section === "qr" && item.id === "salon") ? "page" : undefined}
                     onClick={() => {
                       setSection(item.id);
                       setNavigationOpen(false);
@@ -1297,7 +1304,7 @@ function AppContent() {
         {section === "inicio" && <Dashboard setSection={setSection} orders={orders} floors={restaurantFloors} ingredients={inventoryIngredients} inventoryReady={inventoryReady} inventoryError={inventorySyncError} canViewInventory={hasPermission("view_inventory")} products={products} catalogReady={catalogReady} catalogError={catalogError} canViewCatalog={hasPermission("view_menu") || hasPermission("view_orders")} canManageMenu={hasPermission("manage_menu")} onCreateExpiryPromotion={createExpiryPromotion} />}
         {section === "salon" && <FloorPlan csrfToken={authStatus.csrfToken} editable={hasPermission("manage_floorplan")} orders={orders} floorOrderCounts={floorOrderCounts} canViewOrders={hasPermission("view_orders")} canManageOrders={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} canViewPayments={hasPermission("view_payments")} canManagePayments={hasPermission("manage_payments")} onOpenPayments={openPaymentPanel} onPaymentReviewed={refreshOrders} onCreateOrder={openOrderComposer} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onChangeOrderItemStatus={changeOrderItemStatus} />}
         {section === "pedidos" && <Orders csrfToken={authStatus.csrfToken} orders={orders} floors={restaurantFloors} categories={categories} products={products} pricing={pricing} initialTarget={orderTarget} onTargetUsed={() => setOrderTarget(null)} canManage={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} onChangeStatus={changeOrderItemStatus} canViewPayments={hasPermission("view_payments")} onCreateOrder={createOrder} onOpenPayments={openPaymentPanel} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onCloseSession={closeTableSession} onPaymentReviewed={refreshOrders} />}
-        {section === "pos" && <div className="page-content pos-page"><CounterCheckout csrfToken={authStatus.csrfToken} canCheckout={hasPermission("manage_payments") && hasPermission("manage_orders")} canManageCash={hasPermission("manage_payments")} categories={categories} products={products} pricing={pricing} onInventoryChanged={loadCatalog} /></div>}
+        {section === "pos" && <div className={`page-content pos-page${posLiquidGlass ? " pos-glass" : ""}`}><CounterCheckout csrfToken={authStatus.csrfToken} canCheckout={hasPermission("manage_payments") && hasPermission("manage_orders")} canManageCash={hasPermission("manage_payments")} categories={categories} products={products} pricing={pricing} onInventoryChanged={loadCatalog} /></div>}
         {section === "delivery" && <Suspense fallback={<section className="page-content delivery-loading">Cargando delivery…</section>}><DeliveryDashboard csrfToken={authStatus.csrfToken} /></Suspense>}
         {section === "historial" && <OrderHistory csrfToken={authStatus.csrfToken} />}
         {section === "cocina" && <KitchenDashboard orders={orders} onChangeStatus={changeOrderItemStatus} canUpdate={hasPermission("manage_kitchen")} onScanCode={scanOrderItemQr} businessName={businessName} logoUrl={businessLogoUrl} paperWidth={receiptPaperWidth} />}
@@ -1311,7 +1318,7 @@ function AppContent() {
         {section === "gastos" && <ExpensesDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_expenses")} isOwner={authStatus.isOwner} kind="expense" />}
         {section === "costos" && <ExpensesDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_expenses")} isOwner={authStatus.isOwner} kind="cost" />}
         {section === "qr" && <FloorPlan csrfToken={authStatus.csrfToken} qrMode editable={hasPermission("manage_floorplan")} orders={orders} floorOrderCounts={floorOrderCounts} canViewOrders={hasPermission("view_orders")} canManageOrders={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} canViewPayments={hasPermission("view_payments")} canManagePayments={hasPermission("manage_payments")} onOpenPayments={openPaymentPanel} onPaymentReviewed={refreshOrders} onCreateOrder={openOrderComposer} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onChangeOrderItemStatus={changeOrderItemStatus} />}
-        {section === "negocio" && <BusinessSettings csrfToken={authStatus.csrfToken} lanEnabled={authStatus.lanEnabled} lanUrl={authStatus.lanUrl} httpsEnabled={authStatus.https} canEditBusiness={hasPermission("manage_business")} onCurrencySettingsChange={setCurrencySettings} onBusinessNameChange={setBusinessName} onBusinessLogoChange={setBusinessLogoUrl} onPrintSettingsChange={setReceiptPaperWidth} onThemePaletteChange={setThemePalette} onLogout={async () => {
+        {section === "negocio" && <BusinessSettings csrfToken={authStatus.csrfToken} lanEnabled={authStatus.lanEnabled} lanUrl={authStatus.lanUrl} httpsEnabled={authStatus.https} canEditBusiness={hasPermission("manage_business")} onCurrencySettingsChange={setCurrencySettings} onBusinessNameChange={setBusinessName} onBusinessLogoChange={setBusinessLogoUrl} onPrintSettingsChange={setReceiptPaperWidth} onThemePaletteChange={setThemePalette} onPosLiquidGlassChange={setPosLiquidGlass} onLogout={async () => {
           try {
             await dashboardRequest("/api/auth/logout/", "POST", authStatus.csrfToken);
             await refreshAuthStatus();

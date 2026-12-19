@@ -194,6 +194,25 @@ class DashboardSecurityTests(TestCase):
             palette,
         )
 
+    def test_pos_glass_setting_is_shared_validated_and_requires_management_permission(self):
+        self.configure_dashboard()
+        branding = "/api/business/branding/"
+        self.assertTrue(self.client.get(branding).json()["posLiquidGlass"])
+        response = self.client.patch("/api/business/", data=json.dumps({"posLiquidGlass": False}), content_type="application/json", HTTP_X_CSRFTOKEN=self.csrf_token)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["posLiquidGlass"])
+        self.assertFalse(Client().get(branding).json()["posLiquidGlass"])
+        invalid = self.client.patch("/api/business/", data=json.dumps({"posLiquidGlass": "true"}), content_type="application/json", HTTP_X_CSRFTOKEN=self.csrf_token)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertFalse(BusinessProfile.get_current().pos_liquid_glass)
+        viewer = get_user_model().objects.create_user("glass-viewer", password="long-test-password", is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(content_type__app_label="restaurants", codename="view_business"))
+        self.client.force_login(viewer)
+        self.csrf_token = self.client.get(reverse("dashboard-status")).json()["csrfToken"]
+        denied = self.client.patch("/api/business/", data=json.dumps({"posLiquidGlass": True}), content_type="application/json", HTTP_X_CSRFTOKEN=self.csrf_token)
+        self.assertEqual(denied.status_code, 403)
+        self.assertFalse(BusinessProfile.get_current().pos_liquid_glass)
+
     def test_qr_scan_notifies_only_its_location_without_opening_a_session(self):
         self.configure_dashboard()
         seat = TableAccess.objects.create(
@@ -2354,8 +2373,13 @@ class DashboardSecurityTests(TestCase):
         frontend_dir = TemporaryDirectory()
         self.addCleanup(frontend_dir.cleanup)
         Path(frontend_dir.name, "index.html").write_text("<!doctype html><title>Mesa</title>", encoding="utf-8")
+        Path(frontend_dir.name, "sw.js").write_text("// service worker", encoding="utf-8")
+        Path(frontend_dir.name, "manifest.webmanifest").write_text("{}", encoding="utf-8")
         with override_settings(LAN_GUEST_ONLY=True, FRONTEND_DIST_DIR=Path(frontend_dir.name)):
             self.assertEqual(waiter_client.get("/waiter/", REMOTE_ADDR=remote_address).status_code, 200)
+            self.assertEqual(waiter_client.get("/sw.js", REMOTE_ADDR=remote_address).status_code, 200)
+            self.assertEqual(waiter_client.get("/manifest.webmanifest", REMOTE_ADDR=remote_address).status_code, 200)
+            self.assertEqual(waiter_client.post("/sw.js", REMOTE_ADDR=remote_address).status_code, 403)
             self.assertEqual(waiter_client.get("/api/orders/", REMOTE_ADDR=remote_address).status_code, 200)
             self.assertEqual(waiter_client.get("/api/floorplan/tables/", REMOTE_ADDR=remote_address).status_code, 200)
             self.assertEqual(waiter_client.get("/api/menu/?dashboard=1", REMOTE_ADDR=remote_address).status_code, 200)

@@ -4,6 +4,7 @@ import { dashboardRequest } from "../app/api";
 import { useCurrency } from "../app/currency";
 import type { InventoryIngredient, InventoryUnit, Supplier } from "./models";
 import { validateInventoryIngredients } from "./inventoryAlerts";
+import InventoryCreateDialog, { purchaseUnits } from "./InventoryCreateDialog";
 
 type Movement = {
   id: number;
@@ -16,10 +17,9 @@ type Movement = {
   createdAt: string;
 };
 
-type InventoryResponse = { ingredients: InventoryIngredient[]; movements: Movement[] };
+type InventoryResponse = { ingredients: InventoryIngredient[]; movements: Movement[]; supportsCompleteCreation?: boolean };
 
 const unitName = (unit: InventoryUnit) => unit === "g" ? "g" : unit === "ml" ? "ml" : "unidad(es)";
-const purchaseUnits = (unit: InventoryUnit) => unit === "g" ? ["g", "kg"] : unit === "ml" ? ["ml", "l"] : ["unit"];
 const movementName = (kind: Movement["kind"]) => kind === "purchase" ? "Compra" : kind === "sale" ? "Venta" : "Ajuste";
 
 function InventoryDashboard({
@@ -36,11 +36,10 @@ function InventoryDashboard({
   const { formatMoney } = useCurrency();
   const [inventory, setInventory] = useState<InventoryResponse>({ ingredients: [], movements: [] });
   const [loading, setLoading] = useState(true);
+  const [inventoryLoaded, setInventoryLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [name, setName] = useState("");
-  const [baseUnit, setBaseUnit] = useState<InventoryUnit>("g");
-  const [lowStockThreshold, setLowStockThreshold] = useState("0");
+  const [creating, setCreating] = useState(false);
   const [purchaseId, setPurchaseId] = useState<string | null>(null);
   const [quantity, setQuantity] = useState("");
   const [purchaseUnit, setPurchaseUnit] = useState("g");
@@ -62,6 +61,7 @@ function InventoryDashboard({
       const result = await dashboardRequest<InventoryResponse>("/api/menu/inventory/", "GET", csrfToken);
       validateInventoryIngredients(result.ingredients);
       setInventory(result);
+      setInventoryLoaded(true);
       onInventoryChange(result.ingredients);
       setError("");
     } catch (requestError) {
@@ -78,26 +78,6 @@ function InventoryDashboard({
       .then((result) => { setSuppliers(result.suppliers); setSuppliersLoaded(true); })
       .catch((requestError: unknown) => setSupplierError(requestError instanceof Error ? requestError.message : "No se pudieron cargar los proveedores."));
   }, [csrfToken, canViewSuppliers]);
-
-  const createIngredient = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saving) return;
-    setSaving(true);
-    try {
-      await dashboardRequest("/api/menu/inventory/", "POST", csrfToken, {
-        name: name.trim(),
-        baseUnit,
-        lowStockThreshold: Number(lowStockThreshold),
-      });
-      setName("");
-      setLowStockThreshold("0");
-      await loadInventory();
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "No se pudo registrar el insumo.");
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const openPurchase = (ingredient: InventoryIngredient) => {
     setPurchaseId(ingredient.id);
@@ -178,13 +158,12 @@ function InventoryDashboard({
     </div>
     {error && <p className="form-error" role="alert">{error}</p>}
     {supplierError && <p className="form-error" role="alert">{supplierError}</p>}
-    {canManage && <form className="inventory-create-form" onSubmit={(event) => void createIngredient(event)}>
-      <div><strong>Registrar un insumo</strong><span>Usa gramos para sólidos, mililitros para líquidos y unidades para piezas.</span></div>
-      <label>Nombre<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Ej. Queso mozzarella" maxLength={120} required /></label>
-      <label>Unidad base<select value={baseUnit} onChange={(event) => setBaseUnit(event.target.value as InventoryUnit)}><option value="g">Gramos (g)</option><option value="ml">Mililitros (ml)</option><option value="unit">Unidades</option></select></label>
-      <label>Mínimo de alerta<input type="number" min="0" step="0.001" value={lowStockThreshold} onChange={(event) => setLowStockThreshold(event.target.value)} required /></label>
-      <button className="button button-dark" type="submit" disabled={saving}><Plus size={15} /> Añadir insumo</button>
-    </form>}
+    {canManage && <div className="inventory-create-action"><button className="button button-dark" type="button" disabled={loading || !inventory.supportsCompleteCreation} onClick={() => setCreating(true)}><Plus size={15} /> Registrar insumo</button>
+      {inventoryLoaded && !inventory.supportsCompleteCreation && <p className="form-error" role="alert">No está disponible el registro completo de insumos. Reinicia Mesa y vuelve a cargar la página.</p>}
+    </div>}
+    {creating && <InventoryCreateDialog suppliers={suppliers} canViewSuppliers={canViewSuppliers} suppliersLoaded={suppliersLoaded} supplierError={supplierError}
+      onCreate={async (ingredient) => { await dashboardRequest("/api/menu/inventory/", "POST", csrfToken, ingredient); }}
+      onCreated={() => { void loadInventory(); }} onClose={() => setCreating(false)} />}
     {loading ? <p className="settings-loading">Cargando inventario…</p> : inventory.ingredients.length ? <>
       <section className="inventory-list" aria-label="Insumos registrados">
         {inventory.ingredients.map((ingredient) => <article className={`inventory-card ${ingredient.isLowStock ? "low" : ""}`} key={ingredient.id}>

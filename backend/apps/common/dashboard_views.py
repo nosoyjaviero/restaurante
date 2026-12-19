@@ -66,6 +66,7 @@ def _business_profile_json(profile):
         "receiptPaperWidth": profile.receipt_paper_width,
         "receiptFooter": profile.receipt_footer,
         "themePalette": profile.theme_palette or {},
+        "posLiquidGlass": profile.pos_liquid_glass,
         "requireGuestOrderApproval": profile.require_guest_order_approval,
         "requireCardRequestDetails": profile.require_card_request_details,
     }
@@ -267,6 +268,7 @@ def dashboard_business(request):
         "taxEnabled", "taxRate", "serviceChargeEnabled", "serviceChargeRate",
         "receiptPaperWidth", "receiptFooter",
         "themePalette",
+        "posLiquidGlass",
         "requireGuestOrderApproval",
         "requireCardRequestDetails",
     }
@@ -295,6 +297,7 @@ def dashboard_business(request):
         ("serviceChargeEnabled", "service_charge_enabled"),
         ("requireGuestOrderApproval", "require_guest_order_approval"),
         ("requireCardRequestDetails", "require_card_request_details"),
+        ("posLiquidGlass", "pos_liquid_glass"),
     ):
         value = data.get(field, getattr(profile, model_field))
         if not isinstance(value, bool):
@@ -338,6 +341,7 @@ def dashboard_business_branding(request):
         "logoUrl": profile.logo.url if profile.logo else "",
         "receiptPaperWidth": profile.receipt_paper_width,
         "themePalette": profile.theme_palette or {},
+        "posLiquidGlass": profile.pos_liquid_glass,
     })
 
 

@@ -101,6 +101,7 @@ def _product_json(product, now=None, include_inventory=False, balances=None, dai
     result = {
         "id": str(product.pk),
         "name": product.name,
+        "code": product.code or "",
         "categoryId": str(product.category_id),
         "description": product.description,
         "price": float(price),
@@ -214,13 +215,23 @@ def _delete_product_images(product, remove_primary=False):
         product.image = ""
 
 
-def _validate_product(payload, partial=False):
+def _validate_product(payload, partial=False, product_id=None):
     values = {}
     if not partial or "name" in payload:
         name = payload.get("name", "")
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
             raise ValueError("Escribe un nombre de producto válido.")
         values["name"] = name.strip()
+    if "code" in payload or not partial:
+        code = payload.get("code", "")
+        if not isinstance(code, str):
+            raise ValueError("El código del producto no es válido.")
+        code = code.strip().upper()
+        if len(code) > 12 or any(not char.isprintable() for char in code):
+            raise ValueError("El código debe tener hasta 12 caracteres visibles.")
+        if code and MenuProduct.objects.filter(code=code).exclude(pk=product_id).exists():
+            raise ValueError("Ya existe un producto con ese código.")
+        values["code"] = code or None
     if not partial or "categoryId" in payload:
         try:
             values["category"] = MenuCategory.objects.get(pk=int(payload["categoryId"]))
@@ -577,9 +588,16 @@ def create_product(request):
         return JsonResponse({"error": str(error)}, status=400)
     with transaction.atomic():
         product = MenuProduct(**values)
+        try:
+            with transaction.atomic():
+                product.save()
+        except IntegrityError:
+            if product.code and MenuProduct.objects.filter(code=product.code).exists():
+                return JsonResponse({"error": "Ya existe un producto con ese código."}, status=400)
+            raise
         if image:
             product.image.save(image.name, image, save=False)
-        product.save()
+            product.save(update_fields=["image"])
         _save_recipe(product, recipe)
         for upload in images:
             MenuProductImage.objects.create(product=product, image=upload)
@@ -609,7 +627,7 @@ def product_detail(request, product_id):
         payload = _read_payload(request)
         if "recipe" in payload and not _inventory_allowed(request, manage=True):
             return JsonResponse({"error": "No tienes permiso para administrar las recetas y los insumos."}, status=403)
-        values = _validate_product(payload, partial=True)
+        values = _validate_product(payload, partial=True, product_id=product.pk)
         recipe = _validated_recipe(payload) if "recipe" in payload else None
         image = _validate_image(request.FILES.get("image"))
         images = _validate_images(request.FILES.getlist("images"))
@@ -624,6 +642,13 @@ def product_detail(request, product_id):
     with transaction.atomic():
         for field, value in values.items():
             setattr(product, field, value)
+        try:
+            with transaction.atomic():
+                product.save()
+        except IntegrityError:
+            if product.code and MenuProduct.objects.filter(code=product.code).exclude(pk=product.pk).exists():
+                return JsonResponse({"error": "Ya existe un producto con ese código."}, status=400)
+            raise
         if remove_images:
             _delete_product_images(product, remove_primary=True)
         elif _remove_image(payload) and product.image:
@@ -746,6 +771,7 @@ def inventory(request):
         movements = InventoryMovement.objects.select_related("ingredient")[:100]
         return JsonResponse({
             "ingredients": [_ingredient_json(item, balances.get(item.pk, Decimal("0"))) for item in ingredients],
+            "supportsCompleteCreation": True,
             "movements": [{
                 "id": item.pk,
                 "ingredient": item.ingredient.name,
@@ -768,16 +794,44 @@ def inventory(request):
             raise ValueError("Selecciona una unidad base válida: gramos, mililitros o unidades.")
         if not threshold.is_finite() or threshold < 0 or threshold > Decimal("99999999999"):
             raise ValueError("El mínimo de inventario no es válido.")
-        ingredient = Ingredient.objects.create(
-            name=name.strip(),
-            base_unit=base_unit,
-            low_stock_threshold=threshold.quantize(Decimal("0.001")),
-        )
+        selected_suppliers = None
+        if "supplierIds" in payload:
+            if not (_permitted(request, "view_purchasing") or _permitted(request, "manage_purchasing")):
+                return JsonResponse({"error": "Necesitas permiso para consultar proveedores."}, status=403)
+            selected_suppliers = _validated_suppliers(payload["supplierIds"])
+        purchase = payload.get("initialPurchase")
+        if purchase is not None and not isinstance(purchase, dict):
+            raise ValueError("Los datos de la compra inicial no son válidos.")
+        with transaction.atomic():
+            ingredient = Ingredient.objects.create(
+                name=name.strip(),
+                base_unit=base_unit,
+                low_stock_threshold=threshold.quantize(Decimal("0.001")),
+            )
+            if selected_suppliers is not None:
+                ingredient.suppliers.set(selected_suppliers)
+            stock = Decimal("0")
+            if purchase is not None:
+                stock, _ = _record_inventory_purchase(ingredient, purchase)
     except (ValueError, InvalidOperation, TypeError) as error:
         return JsonResponse({"error": str(error)}, status=400)
     except IntegrityError:
-        return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
-    return JsonResponse({"ingredient": _ingredient_json(ingredient, Decimal("0"))}, status=201)
+        if Ingredient.objects.filter(name=name.strip()).exists():
+            return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
+        raise
+    return JsonResponse({"ingredient": _ingredient_json(ingredient, stock)}, status=201)
+
+
+def _validated_suppliers(supplier_ids):
+    if not isinstance(supplier_ids, list) or any(
+        not isinstance(item, str) or not item.isascii() or not item.isdigit() or len(item) > 18
+        for item in supplier_ids
+    ) or len(set(supplier_ids)) != len(supplier_ids):
+        raise ValueError("Selecciona proveedores válidos.")
+    suppliers = list(Supplier.objects.filter(pk__in=[int(item) for item in supplier_ids]))
+    if len(suppliers) != len(supplier_ids):
+        raise ValueError("Uno de los proveedores seleccionados ya no existe.")
+    return suppliers
 
 
 @require_http_methods(["PATCH"])
@@ -794,14 +848,7 @@ def inventory_ingredient_detail(request, ingredient_id):
         if "supplierIds" in payload:
             if not (_permitted(request, "view_purchasing") or _permitted(request, "manage_purchasing")):
                 return JsonResponse({"error": "Necesitas permiso para consultar proveedores."}, status=403)
-            if not isinstance(supplier_ids, list) or any(
-                not isinstance(item, str) or not item.isascii() or not item.isdigit() or len(item) > 18
-                for item in supplier_ids
-            ) or len(set(supplier_ids)) != len(supplier_ids):
-                raise ValueError("Selecciona proveedores válidos.")
-            selected_suppliers = list(Supplier.objects.filter(pk__in=[int(item) for item in supplier_ids]))
-            if len(selected_suppliers) != len(supplier_ids):
-                raise ValueError("Uno de los proveedores seleccionados ya no existe.")
+            selected_suppliers = _validated_suppliers(supplier_ids)
         name = payload.get("name", ingredient.name)
         threshold = Decimal(str(payload.get("lowStockThreshold", ingredient.low_stock_threshold)))
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
@@ -833,6 +880,44 @@ def _parse_batch_expiry(value):
         return date.fromisoformat(value)
     except ValueError:
         raise ValueError("La fecha de vencimiento no es válida.") from None
+
+
+def _record_inventory_purchase(ingredient, payload):
+    quantity = Decimal(str(payload.get("quantity")))
+    total_cost = Decimal(str(payload.get("totalCost")))
+    unit = payload.get("unit", ingredient.base_unit)
+    note = payload.get("note", "")
+    expires_on = _parse_batch_expiry(payload.get("expiresOn"))
+    if not isinstance(note, str) or len(note.strip()) > 240:
+        raise ValueError("La nota de la compra no puede superar 240 caracteres.")
+    if unit not in UNIT_CONVERSIONS or UNIT_CONVERSIONS[unit][0] != ingredient.base_unit:
+        raise ValueError("La unidad de compra no coincide con la unidad del insumo.")
+    if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("99999999999"):
+        raise ValueError("La cantidad comprada debe ser mayor que cero.")
+    if not total_cost.is_finite() or total_cost < 0 or total_cost > Decimal("999999999999"):
+        raise ValueError("El costo total de la compra no es válido.")
+    base_quantity = (quantity * UNIT_CONVERSIONS[unit][1]).quantize(Decimal("0.001"))
+    if base_quantity <= 0 or base_quantity > Decimal("99999999999.999"):
+        raise ValueError("La cantidad comprada está fuera del rango permitido.")
+    current_stock = _stock_balances([ingredient.pk]).get(ingredient.pk, Decimal("0"))
+    total_value = current_stock * ingredient.average_unit_cost + total_cost
+    average_unit_cost = (total_value / (current_stock + base_quantity)).quantize(Decimal("0.000001"))
+    if average_unit_cost > Decimal("99999999.999999"):
+        raise ValueError("El costo unitario de la compra supera el límite permitido.")
+    ingredient.average_unit_cost = average_unit_cost
+    ingredient.save(update_fields=["average_unit_cost", "updated_at"])
+    movement = InventoryMovement.objects.create(
+        ingredient=ingredient,
+        kind=InventoryMovement.Kind.PURCHASE,
+        quantity_change=base_quantity,
+        total_cost=total_cost.quantize(Decimal("0.01")),
+        note=note.strip(),
+    )
+    InventoryBatch.objects.create(
+        ingredient=ingredient, purchase=movement,
+        initial_quantity=base_quantity, remaining_quantity=base_quantity, expires_on=expires_on,
+    )
+    return current_stock + base_quantity, movement
 
 
 @require_http_methods(["PATCH"])
@@ -869,41 +954,7 @@ def inventory_purchase(request, ingredient_id):
         payload = _read_payload(request)
         with transaction.atomic():
             ingredient = Ingredient.objects.select_for_update().get(pk=ingredient_id)
-            quantity = Decimal(str(payload.get("quantity")))
-            total_cost = Decimal(str(payload.get("totalCost")))
-            unit = payload.get("unit", ingredient.base_unit)
-            note = payload.get("note", "")
-            expires_on = _parse_batch_expiry(payload.get("expiresOn"))
-            if not isinstance(note, str) or len(note.strip()) > 240:
-                raise ValueError("La nota de la compra no puede superar 240 caracteres.")
-            if unit not in UNIT_CONVERSIONS or UNIT_CONVERSIONS[unit][0] != ingredient.base_unit:
-                raise ValueError("La unidad de compra no coincide con la unidad del insumo.")
-            if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("99999999999"):
-                raise ValueError("La cantidad comprada debe ser mayor que cero.")
-            if not total_cost.is_finite() or total_cost < 0 or total_cost > Decimal("999999999999"):
-                raise ValueError("El costo total de la compra no es válido.")
-            base_quantity = (quantity * UNIT_CONVERSIONS[unit][1]).quantize(Decimal("0.001"))
-            if base_quantity <= 0 or base_quantity > Decimal("99999999999.999"):
-                raise ValueError("La cantidad comprada está fuera del rango permitido.")
-            current_stock = _stock_balances([ingredient.pk]).get(ingredient.pk, Decimal("0"))
-            total_value = current_stock * ingredient.average_unit_cost + total_cost
-            average_unit_cost = (total_value / (current_stock + base_quantity)).quantize(Decimal("0.000001"))
-            if average_unit_cost > Decimal("99999999.999999"):
-                raise ValueError("El costo unitario de la compra supera el límite permitido.")
-            ingredient.average_unit_cost = average_unit_cost
-            ingredient.save(update_fields=["average_unit_cost", "updated_at"])
-            movement = InventoryMovement.objects.create(
-                ingredient=ingredient,
-                kind=InventoryMovement.Kind.PURCHASE,
-                quantity_change=base_quantity,
-                total_cost=total_cost.quantize(Decimal("0.01")),
-                note=note.strip(),
-            )
-            InventoryBatch.objects.create(
-                ingredient=ingredient, purchase=movement,
-                initial_quantity=base_quantity, remaining_quantity=base_quantity, expires_on=expires_on,
-            )
-            stock = current_stock + base_quantity
+            stock, movement = _record_inventory_purchase(ingredient, payload)
     except Ingredient.DoesNotExist:
         return JsonResponse({"error": "No se encontró el insumo."}, status=404)
     except (ValueError, InvalidOperation, TypeError) as error:

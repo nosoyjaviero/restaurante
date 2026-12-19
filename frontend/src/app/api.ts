@@ -28,6 +28,7 @@ export type BusinessProfile = {
   receiptPaperWidth: "58" | "80" | "a4";
   receiptFooter: string;
   themePalette: ThemePalette;
+  posLiquidGlass: boolean;
   requireGuestOrderApproval: boolean;
   requireCardRequestDetails: boolean;
 };

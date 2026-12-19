@@ -1,5 +1,5 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
-import { Building2, Calculator, DollarSign, ImagePlus, LockKeyhole, LogOut, Printer, RefreshCw, Save, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { Building2, Calculator, DollarSign, ImagePlus, LockKeyhole, LogOut, Printer, RefreshCw, Save, ShieldCheck, Sparkles, Trash2, Wifi } from "lucide-react";
 import { dashboardRequest, dashboardUpload, fetchBusinessProfile, fetchCurrencySettings, type BusinessProfile, type CurrencySettings } from "../app/api";
 import { DEFAULT_THEME_PALETTE, normalizeThemePalette, type ThemePalette } from "../app/themePalette";
 import ThemePaletteSettings from "./ThemePaletteSettings";
@@ -15,10 +15,11 @@ type Props = {
   onBusinessLogoChange: (logoUrl: string) => void;
   onPrintSettingsChange: (paperWidth: BusinessProfile["receiptPaperWidth"]) => void;
   onThemePaletteChange: (palette: ThemePalette) => void;
+  onPosLiquidGlassChange: (enabled: boolean) => void;
   onLogout: () => void;
 };
 
-function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEditBusiness, onCurrencySettingsChange, onBusinessNameChange, onBusinessLogoChange, onPrintSettingsChange, onThemePaletteChange, onLogout }: Props) {
+function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEditBusiness, onCurrencySettingsChange, onBusinessNameChange, onBusinessLogoChange, onPrintSettingsChange, onThemePaletteChange, onPosLiquidGlassChange, onLogout }: Props) {
   const [settingsSection, setSettingsSection] = useState<"business" | "billing" | "appearance" | "security">("business");
   const [profile, setProfile] = useState<BusinessProfile>({
     name: "",
@@ -35,11 +36,14 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     receiptPaperWidth: "80",
     receiptFooter: "",
     themePalette: DEFAULT_THEME_PALETTE,
+    posLiquidGlass: true,
     requireGuestOrderApproval: true,
     requireCardRequestDetails: false,
   });
   const [loading, setLoading] = useState(true);
   const [savingBusiness, setSavingBusiness] = useState(false);
+  const [savingGlass, setSavingGlass] = useState(false);
+  const [glassMessage, setGlassMessage] = useState("");
   const [savingPassword, setSavingPassword] = useState(false);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -128,6 +132,22 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     const normalizedPalette = normalizeThemePalette(saved.themePalette);
     setProfile((current) => ({ ...current, themePalette: normalizedPalette }));
     onThemePaletteChange(normalizedPalette);
+  };
+
+  const setGlassAppearance = async (enabled: boolean) => {
+    setError("");
+    setGlassMessage("");
+    setSavingGlass(true);
+    try {
+      const saved = await dashboardRequest<BusinessProfile>("/api/business/", "PATCH", csrfToken, { posLiquidGlass: enabled });
+      setProfile((current) => ({ ...current, posLiquidGlass: saved.posLiquidGlass }));
+      onPosLiquidGlassChange(saved.posLiquidGlass);
+      setGlassMessage("Apariencia del POS guardada para el negocio.");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "No se pudo guardar la apariencia del POS.");
+    } finally {
+      setSavingGlass(false);
+    }
   };
 
   const uploadLogo = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -269,7 +289,14 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
         </section>
 
         <div className="settings-stack" hidden={settingsSection === "business"}>
-          <div hidden={settingsSection !== "appearance"}><ThemePaletteSettings value={profile.themePalette} disabled={!canEditBusiness} onSave={persistThemePalette} /></div>
+          <div hidden={settingsSection !== "appearance"}>
+            <section className="settings-card">
+              <div className="settings-card-heading"><span className="settings-card-icon"><Sparkles size={18} /></span><div><h2>Apariencia del POS</h2><p>El efecto se comparte con los dispositivos del negocio.</p></div></div>
+              <label className="settings-charge-toggle"><input type="checkbox" checked={profile.posLiquidGlass} disabled={!canEditBusiness || savingGlass} onChange={(event) => void setGlassAppearance(event.target.checked)} /><span><strong>Liquid Glass flotante</strong><small>Aplica vidrio translúcido y animaciones al punto de venta.</small></span></label>
+              {glassMessage && <div className="settings-success" role="status">{glassMessage}</div>}
+            </section>
+            <ThemePaletteSettings value={profile.themePalette} disabled={!canEditBusiness} onSave={persistThemePalette} />
+          </div>
           <section className="settings-card" hidden={settingsSection !== "billing"}>
             <div className="settings-card-heading"><span className="settings-card-icon network"><Printer size={18} /></span><div><h2>Impresión y comprobantes</h2><p>Configura el ancho de papel y el mensaje final. El sistema operativo permite seleccionar la impresora al imprimir.</p></div></div>
             <form className="settings-form" onSubmit={saveBusiness}>
