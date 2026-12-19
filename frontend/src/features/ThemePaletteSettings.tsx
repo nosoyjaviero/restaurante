@@ -52,9 +52,9 @@ function ThemePaletteSettings({ value, disabled, onSave }: Props) {
       <div className="settings-form">
         <div className="theme-palette-presets" aria-label="Paletas prediseñadas">
           {THEME_PALETTE_PRESETS.map((preset) => (
-            <button key={preset.name} className="button button-light button-small" type="button" disabled={disabled || saving} onClick={() => { setDraft(normalizeThemePalette(preset.palette)); setMessage(""); setError(""); }}>
-              <span className="theme-palette-preset-dot" style={{ background: preset.palette.light.accent }} />
-              {preset.name}
+            <button key={preset.name} className="button button-light button-small" type="button" disabled={disabled || saving} onClick={() => { setDraft((current) => preset.darkOnly ? { ...current, dark: { ...preset.palette.dark } } : normalizeThemePalette(preset.palette)); if (preset.darkOnly) setMode("dark"); setMessage(""); setError(""); }}>
+              <span className="theme-palette-preset-dot" style={{ background: preset.darkOnly ? preset.palette.dark.accent : preset.palette.light.accent }} />
+              {preset.name}{preset.darkOnly ? " · oscuro" : ""}
             </button>
           ))}
         </div>

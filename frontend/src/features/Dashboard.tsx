@@ -8,14 +8,18 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
+import { useState } from "react";
 import type { Section } from "../app/App";
 import { useCurrency } from "../app/currency";
-import type { GuestOrder, RestaurantFloor } from "./models";
+import type { GuestOrder, InventoryIngredient, MenuProduct, RestaurantFloor } from "./models";
+import { getInventoryAlerts } from "./inventoryAlerts";
+import ExpiryPromotions from "./ExpiryPromotions";
 
-type Props = { setSection: (section: Section) => void; orders: GuestOrder[]; floors?: RestaurantFloor[]; menuPreview?: boolean };
+type Props = { setSection: (section: Section) => void; orders: GuestOrder[]; floors?: RestaurantFloor[]; menuPreview?: boolean; ingredients: InventoryIngredient[]; inventoryReady: boolean; inventoryError: string; canViewInventory: boolean; products: MenuProduct[]; catalogReady: boolean; catalogError: string; canViewCatalog: boolean; canManageMenu: boolean; onCreateExpiryPromotion: (productId: string, promotion: { batchId: number; percentage: number; endsOn: string; endsAt: string }) => Promise<void> };
 
-function Dashboard({ setSection, orders, floors = [], menuPreview = false }: Props) {
+function Dashboard({ setSection, orders, floors = [], menuPreview = false, ingredients, inventoryReady, inventoryError, canViewInventory, products, catalogReady, catalogError, canViewCatalog, canManageMenu, onCreateExpiryPromotion }: Props) {
   const { formatMoney } = useCurrency();
+  const [showExpiryPromotions, setShowExpiryPromotions] = useState(false);
   if (menuPreview) {
     return (
       <div className="page-content">
@@ -58,13 +62,25 @@ function Dashboard({ setSection, orders, floors = [], menuPreview = false }: Pro
   }, new Map());
   const topProduct = [...topOrderedItem.entries()].sort((first, second) => second[1] - first[1])[0];
   const today = new Date().toLocaleDateString("es-MX", { weekday: "long", day: "numeric", month: "long" });
+  const inventoryAlerts = getInventoryAlerts(ingredients);
 
   return (
-    <div className="page-content">
+    <div className="page-content dashboard-glass">
       <div className="page-heading">
         <div><div className="eyebrow">{today.toLocaleUpperCase("es-MX")}</div><h1>¡Buen día! <span className="wave">✳</span></h1><p>Esto es lo que está pasando hoy en tu restaurante.</p></div>
         <button className="button button-dark" onClick={() => setSection("salon")}><Plus size={16} /> Configurar salón</button>
       </div>
+
+      {canViewInventory && <section className="panel inventory-quick-panel" aria-label="Alertas de inventario">
+        <header><div><h2>Inventario · vista rápida</h2><p>Existencias bajas y lotes próximos a vencer</p></div><button type="button" className="text-button" onClick={() => setSection("inventario")}>Ver insumos <ArrowRight size={15} /></button></header>
+        {inventoryError ? <p className="form-error" role="alert">{inventoryError}</p> : !inventoryReady ? <p>Consultando inventario…</p> : inventoryAlerts.length ? <div className="inventory-quick-list">{inventoryAlerts.slice(0, 5).map((alert) => <button type="button" key={alert.id} onClick={() => setSection("inventario")}><strong>{alert.title}</strong><span>{alert.detail}</span></button>)}</div> : <p>No hay insumos bajos ni lotes próximos a vencer.</p>}
+        <div className="expiry-quick-action">
+          <div><strong>Insumos próximos a vencer</strong><span>Consulta los productos vinculados y crea promociones.</span></div>
+          <button type="button" className="button button-dark" onClick={() => setShowExpiryPromotions(true)}><Sparkles size={15} /> Ver y promocionar</button>
+        </div>
+      </section>}
+
+      {showExpiryPromotions && <ExpiryPromotions ingredients={ingredients} inventoryReady={inventoryReady} inventoryError={inventoryError} products={products} catalogReady={catalogReady} catalogError={catalogError} canViewCatalog={canViewCatalog} canManageMenu={canManageMenu} onCreate={onCreateExpiryPromotion} onClose={() => setShowExpiryPromotions(false)} />}
 
       <section className="metric-grid" aria-label="Resumen del día">
         <article className="metric-card">

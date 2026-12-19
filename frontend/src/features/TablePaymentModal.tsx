@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Banknote, Check, CreditCard, ReceiptText, Smartphone, X } from "lucide-react";
 import { dashboardRequest } from "../app/api";
 import { useCurrency } from "../app/currency";
@@ -53,6 +53,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
   const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const paymentRecorded = useRef(false);
 
   const loadAccount = useCallback(async () => {
     try {
@@ -64,7 +65,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
       const nextTable = tableResult.tables.find((item) => item.floorId === target.floorId && item.tableId === target.tableId) ?? null;
       setTable(nextTable);
       setPayments(paymentResult.payments);
-      setError(nextTable ? "" : "No se encontró una cuenta abierta para esta mesa.");
+      setError(nextTable || paymentRecorded.current ? "" : "No se encontró una cuenta abierta para esta mesa.");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "No se pudo cargar la cuenta de esta mesa.");
     } finally {
@@ -108,8 +109,8 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
 
   useEffect(() => {
     setAmount(dueForSelection > 0 ? dueForSelection.toFixed(2) : "");
-    setCashReceived(dueForSelection > 0 ? dueForSelection.toFixed(2) : "");
-  }, [dueForSelection]);
+    setCashReceived("");
+  }, [dueForSelection, customer, target.floorId, target.tableId]);
 
   const updateNumericField = (key: typeof keypadKeys[number] | "clear") => {
     const activeValue = numericField === "amount" ? amount : cashReceived;
@@ -147,7 +148,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
       setError("El monto debe ser mayor que cero y no superar el saldo de la selección.");
       return;
     }
-    if (method === "cash" && (!Number.isFinite(receivedAmount) || receivedAmount < amountValue)) {
+    if (method === "cash" && (!cashReceived.trim() || !Number.isFinite(receivedAmount) || receivedAmount < amountValue)) {
       setError("El efectivo recibido debe cubrir el monto a cobrar.");
       return;
     }
@@ -169,7 +170,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
         ? { reference: sinpeReference.trim(), payerPhone: payerPhone.trim() }
         : { reference: cardReference.trim(), brand: cardBrand, lastFour };
     try {
-      await dashboardRequest("/api/orders/payments/", "POST", csrfToken, {
+      const result = await dashboardRequest<{ payment: PaymentRecord }>("/api/orders/payments/", "POST", csrfToken, {
         floorId: target.floorId,
         tableId: target.tableId,
         customer,
@@ -177,8 +178,9 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
         amount: amountValue,
         details,
       });
-      setSuccess(method === "cash" && changeDue > 0
-        ? `Pago registrado. Entrega ${formatMoney(changeDue)} de vuelto.`
+      paymentRecorded.current = true;
+      setSuccess(method === "cash"
+        ? `Pago registrado. Recibido ${formatMoney(Number(result.payment.details.amountReceived))}; entrega ${formatMoney(Number(result.payment.details.change))} de vuelto.`
         : "Pago registrado correctamente.");
       await loadAccount();
     } catch (requestError) {
@@ -202,7 +204,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
 
         {error && <p className="form-error payment-checkout-message" role="alert">{error}</p>}
         {success && <p className="payment-checkout-success" role="status"><Check size={15} />{success}</p>}
-        {loading ? <div className="payment-checkout-loading">Cargando la cuenta…</div> : !table ? <div className="payment-checkout-loading"><ReceiptText size={28} /><strong>Cuenta no disponible</strong><span>Actualiza el plano y vuelve a abrir el cobro.</span></div> : (
+        {loading ? <div className="payment-checkout-loading">Cargando la cuenta…</div> : !table ? <div className="payment-checkout-loading"><ReceiptText size={28} /><strong>{paymentRecorded.current ? "Cuenta sin saldo pendiente" : "Cuenta no disponible"}</strong><span>{paymentRecorded.current ? "Puedes cerrar esta ventana." : "Actualiza el plano y vuelve a abrir el cobro."}</span></div> : (
           <div className="payment-checkout-body">
             <aside className="payment-checkout-summary">
               <div className="payment-checkout-balance"><span>SALDO PENDIENTE</span><strong>{formatMoney(table.balanceDue)}</strong><small>{table.orders.length} {table.orders.length === 1 ? "pedido" : "pedidos"} · {formatMoney(table.total)} consumidos</small></div>
@@ -221,7 +223,7 @@ function TablePaymentModal({ target, csrfToken, canManage, onClose }: {
               <div className="payment-checkout-totals"><span>Total de consumo <b>{formatMoney(table.total)}</b></span><span>Pagado <b>−{formatMoney(table.paid)}</b></span><strong>Por cobrar <b>{formatMoney(dueForSelection)}</b></strong></div>
               <div className="payment-checkout-history">
                 <span>Últimos pagos</span>
-                {payments.length ? payments.slice(-2).reverse().map((payment) => <small key={payment.id}>{methodLabel(payment.method)} · {payment.customer || "Mesa completa"} · {formatMoney(payment.amount)}</small>) : <small>Aún no hay pagos registrados.</small>}
+                {payments.length ? payments.slice(0, 2).map((payment) => <small key={payment.id}>{methodLabel(payment.method)} · {payment.customer || "Mesa completa"} · {formatMoney(payment.amount)}{payment.method === "cash" && payment.details.amountReceived !== undefined && payment.details.change !== undefined ? ` · Recibido ${formatMoney(Number(payment.details.amountReceived))} · Vuelto ${formatMoney(Number(payment.details.change))}` : ""}</small>) : <small>Aún no hay pagos registrados.</small>}
               </div>
             </aside>
 

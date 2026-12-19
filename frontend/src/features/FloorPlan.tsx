@@ -10,6 +10,24 @@ type TableItem = { id: number; x: number; y: number; seats: number; chairAngles:
 type LooseChair = { id: number; x: number; y: number; angle: number; pairId: string | null; qrEnabled: boolean };
 type BarChair = { id: number; x: number; y: number; angle: number; qrEnabled: boolean };
 type TableSessionInfo = { id: string; floorId: string; tableId: number; tableName: string; seatIndex: number | null; status: "open" | "closed"; approvalStatus: "pending" | "approved" | "rejected"; customerName: string; approvalReviewedAt?: string | null; openedAt: string; lastActivityAt?: string | null; isConnected?: boolean; closedAt: string | null };
+type QrScan = { floorId: string; tableId: number; seatIndex: number | null; scannedAt: string };
+type BlockedAccess = { floorId: string; tableId: number; seatIndex: number | null };
+type FloorSignals = { scan: boolean; call: boolean; kitchen: boolean };
+const locationKey = (floorId: string, tableId: number, seatIndex: number | null) => JSON.stringify([floorId, tableId, seatIndex]);
+const signalDescription = (signals: FloorSignals) => [
+  signals.scan && "Lectura reciente del QR",
+  signals.call && "Llamada al mesero pendiente",
+  signals.kitchen && "Cambio reciente de preparación",
+].filter(Boolean).join(". ");
+
+function FloorEventSignals({ signals }: { signals: FloorSignals }) {
+  if (!signals.scan && !signals.call && !signals.kitchen) return null;
+  return <span className="floor-event-signals" aria-hidden="true">
+    {signals.scan && <span className="floor-event-signal scan" title="Lectura reciente del QR">QR</span>}
+    {signals.call && <span className="floor-event-signal call" title="Llamada al mesero pendiente">!</span>}
+    {signals.kitchen && <span className="floor-event-signal kitchen" title="Cambio reciente de preparación">C</span>}
+  </span>;
+}
 type QrNetworkStatus = { enabled: boolean; address: string; security: "http" | "https"; message: string };
 type FloorItem = {
   id: string;
@@ -163,6 +181,8 @@ function FloorPlan({
   const [qrNetworkError, setQrNetworkError] = useState("");
   const [qrNetworkRefresh, setQrNetworkRefresh] = useState(0);
   const [sessions, setSessions] = useState<TableSessionInfo[]>([]);
+  const [recentScans, setRecentScans] = useState<QrScan[]>([]);
+  const [blockedAccess, setBlockedAccess] = useState<BlockedAccess[]>([]);
   const [sessionError, setSessionError] = useState("");
   const [sessionUpdating, setSessionUpdating] = useState(false);
   const [waiterCalls, setWaiterCalls] = useState<WaiterCallInfo[]>([]);
@@ -209,6 +229,12 @@ function FloorPlan({
   const selectedSession = selectedTarget
     ? sessions.find((session) => session.floorId === selectedTarget.floorId && session.tableId === selectedTarget.tableId && session.seatIndex === (selectedBarChair || activeLooseChair ? null : selectedSeatIndex))
     : undefined;
+  const tableBlocked = selectedTarget && blockedAccess.some((item) =>
+    item.floorId === selectedTarget.floorId && item.tableId === selectedTarget.tableId && item.seatIndex === null,
+  );
+  const selectedBlocked = selectedTarget && (tableBlocked || blockedAccess.some((item) =>
+    item.floorId === selectedTarget.floorId && item.tableId === selectedTarget.tableId && item.seatIndex === selectedSeatIndex,
+  ));
   const selectedOrderableId = selectedTable?.id ?? selectedBarChair?.id ?? activeLooseChair?.id;
   const selectedOrderSessions = selectedOrderableId === undefined
     ? []
@@ -228,6 +254,16 @@ function FloorPlan({
   ) : [];
   const selectedOrderItems = tableOrders.flatMap((order) => order.items);
   const activeFloorWaiterCalls = waiterCalls.filter((call) => call.floorId === activeFloor.id);
+  const kitchenSignalLocations = new Set(orders.flatMap((order) =>
+    order.floorId && order.tableId !== undefined && order.items.some((item) => item.recentPreparationChange)
+      ? [locationKey(order.floorId, order.tableId, order.seatIndex ?? null)]
+      : [],
+  ));
+  const signalsFor = (tableId: number, seatIndex: number | null): FloorSignals => ({
+    scan: recentScans.some((scan) => scan.floorId === activeFloor.id && scan.tableId === tableId && scan.seatIndex === seatIndex),
+    call: activeFloorWaiterCalls.some((call) => call.tableId === tableId && call.seatIndex === seatIndex),
+    kitchen: kitchenSignalLocations.has(locationKey(activeFloor.id, tableId, seatIndex)),
+  });
   const activeFloorPaymentRequests = paymentRequests.filter(
     (paymentRequest) => paymentRequest.floorId === activeFloor.id && paymentRequest.status === "pending",
   );
@@ -612,12 +648,17 @@ function FloorPlan({
     const loadSessions = async () => {
       try {
         const query = new URLSearchParams({ floorId: activeFloorId });
-        const result = await dashboardRequest<{ sessions: TableSessionInfo[] }>(`/api/orders/sessions/?${query}`, "GET", csrfToken);
+        const result = await dashboardRequest<{ sessions: TableSessionInfo[]; recentScans: QrScan[]; blockedAccess: BlockedAccess[] }>(`/api/orders/sessions/?${query}`, "GET", csrfToken);
+        if (!Array.isArray(result.sessions) || !Array.isArray(result.recentScans) || !Array.isArray(result.blockedAccess)) {
+          throw new Error("No se pudieron cargar las sesiones: el servidor no coincide con esta versión. Actualiza y reinicia Mesa.");
+        }
         if (active) {
           setSessions((current) => [
             ...current.filter((session) => session.floorId !== activeFloorId),
             ...result.sessions,
           ]);
+          setRecentScans(result.recentScans);
+          setBlockedAccess((current) => [...current.filter((item) => item.floorId !== activeFloorId), ...result.blockedAccess]);
           setSessionError("");
         }
       } catch (error) {
@@ -726,6 +767,11 @@ function FloorPlan({
     if (floor?.bar?.chairs.some((chair) => chair.id === waiterCall.tableId)) {
       setSelected(`bar-chair:${waiterCall.tableId}`);
       setSelectedSeatIndex(null);
+      return;
+    }
+    if (floor?.looseChairs.some((chair) => chair.id === waiterCall.tableId)) {
+      setSelected(`loose:${waiterCall.tableId}`);
+      setSelectedSeatIndex(null);
     }
   };
 
@@ -786,7 +832,7 @@ function FloorPlan({
     if (action === "close") {
       const confirmation = selectedOrderDue > 0
         ? `La cuenta todavía tiene ${formatMoney(selectedOrderDue)} pendientes. ¿Cerrar la sesión de todos modos?`
-        : "¿Cerrar la sesión de esta mesa? Los teléfonos conectados ya no podrán enviar pedidos.";
+        : "¿Cerrar esta sesión? La mesa o silla seleccionada no aceptará nuevas solicitudes hasta que la habilites.";
       if (!window.confirm(confirmation)) return;
     }
     setSessionUpdating(true);
@@ -802,6 +848,10 @@ function FloorPlan({
         ...current.filter((session) => !(session.floorId === result.session.floorId && session.tableId === result.session.tableId && session.seatIndex === result.session.seatIndex)),
         result.session,
       ]);
+      setBlockedAccess((current) => {
+        const remaining = current.filter((item) => !(item.floorId === selectedTarget.floorId && item.tableId === selectedTarget.tableId && item.seatIndex === selectedSeatIndex));
+        return action === "close" ? [...remaining, { floorId: selectedTarget.floorId, tableId: selectedTarget.tableId, seatIndex: selectedSeatIndex }] : remaining;
+      });
     } catch (error) {
       setSessionError(error instanceof Error ? error.message : "No se pudo actualizar la sesión.");
     } finally {
@@ -1199,7 +1249,7 @@ function FloorPlan({
         <span>{qrNetwork?.enabled
           ? `Dirección del restaurante: ${qrNetwork.address}. Los teléfonos deben estar conectados a la misma Wi‑Fi.`
           : qrNetwork?.message || qrNetworkError || "Comprobando la conexión de red…"}</span>
-        {qrNetwork?.enabled && qrNetwork.security === "https" && <small>La conexión está cifrada. En cada teléfono, abre esta dirección y continúa después de la advertencia inicial del certificado de Mesa para que el navegador permita usar la cámara.</small>}
+        {qrNetwork?.enabled && qrNetwork.security === "https" && <small>Para evitar el aviso de conexión no segura, instala y confía en la autoridad certificadora local de Mesa en cada dispositivo. Consulta las instrucciones en Datos del negocio · Seguridad de red; no ignores la advertencia.</small>}
         {qrNetwork?.enabled && qrNetwork.security === "http" && <small>Esta dirección no permite escanear con la cámara del teléfono. Usa la versión de Mesa con HTTPS y una Wi‑Fi privada con contraseña.</small>}
         <button type="button" className="button button-light button-small" onClick={() => { setQrNetwork(null); setQrNetworkError(""); setQrNetworkRefresh((current) => current + 1); }}>Revisar conexión</button>
       </section>}
@@ -1247,6 +1297,7 @@ function FloorPlan({
               const approvalPending = independentChairNeedsApproval(chair.id);
               const chairPayments = activeFloorPaymentRequests.filter((request) => request.tableId === chair.id);
               const waiterCall = activeFloorWaiterCalls.find((call) => call.tableId === chair.id);
+              const signals = signalsFor(chair.id, null);
               return <button
               key={`bar-chair-${chair.id}`}
               data-orderable-key={`bar-chair:${chair.id}`}
@@ -1255,9 +1306,9 @@ function FloorPlan({
               onPointerDown={editable ? (event) => startMovingBarChair(chair, event) : undefined}
               onClick={(event) => { event.stopPropagation(); selectBarChair(chair.id); }}
               onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectBarChair(chair.id); setOrdersModalOpen(true); } }}
-              aria-label={`Silla ${index + 1} del bar${chair.qrEnabled ? ", QR activado" : ", QR desactivado"}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}`}
+              aria-label={`Silla ${index + 1} del bar${chair.qrEnabled ? ", QR activado" : ", QR desactivado"}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}. ${signalDescription(signals)}`}
               title={`${approvalPending ? "Pedido pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados. ${editable ? "Arrastra para mover; doble clic o doble toque para abrir los pedidos." : "Doble clic o doble toque para abrir los pedidos."}`}
-            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<span className="bar-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="bar-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
+            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<FloorEventSignals signals={signals} /><span className="bar-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="bar-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
             })}
             {activeFloor.entrance && <button className={`floor-zone zone-entry ${selected === "entrance" ? "selected" : ""}`} style={{ left: `${activeFloor.entrance.x}%`, top: `${activeFloor.entrance.y}%`, transform: `translate(-50%, -50%) rotate(${activeFloor.entrance.angle}deg)` }} onPointerDown={editable ? startMovingEntrance : undefined} onClick={() => { setSelected("entrance"); setSelectedSeatIndex(null); }} aria-label={editable ? "Entrada, arrastra para mover" : "Entrada"}><DoorOpen size={18} /><span>ENTRADA</span></button>}
             {activeFloor.looseChairs.map((chair, index) => {
@@ -1268,6 +1319,7 @@ function FloorPlan({
               const approvalPending = independentChairNeedsApproval(chair.id);
               const waiterCall = activeFloorWaiterCalls.find((call) => call.tableId === chair.id);
               const chairPayments = activeFloorPaymentRequests.filter((request) => request.tableId === chair.id);
+              const signals = signalsFor(chair.id, null);
               return <button
               key={`loose-${chair.id}`}
               data-orderable-key={`loose-chair:${chair.id}`}
@@ -1276,9 +1328,9 @@ function FloorPlan({
               onPointerDown={editable ? (event) => startMovingLooseChair(chair, event) : undefined}
               onClick={() => selectLooseChair(chair.id)}
               onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openIndependentChairFromKeyboard(chair.id); } }}
-              aria-label={`Silla independiente ${index + 1}${chair.pairId ? ", parte de una pareja" : ""}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}`}
+              aria-label={`Silla independiente ${index + 1}${chair.pairId ? ", parte de una pareja" : ""}${connected ? ", cliente conectado" : ""}. ${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados${approvalPending ? ". Solicitud pendiente de aprobación" : ""}. ${signalDescription(signals)}`}
               title={`${approvalPending ? "Solicitud pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados. ${chair.pairId ? "Parte de una pareja; " : ""}${editable ? "Arrastra para mover; doble clic o doble toque para abrir los pedidos." : "Doble clic o doble toque para abrir los pedidos."}`}
-            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<span className="loose-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="chair-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
+            ><Armchair size={17} />{chair.qrEnabled && <ScanLine size={9} />}<FloorEventSignals signals={signals} /><span className="loose-chair-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{waiterCall && <span className="chair-waiter-call" title={`Llamada de ${waiterCall.callerName}`}><BellRing size={9} /></span>}{chairPayments.length > 0 && <span className="chair-payment-request" title="Solicitud de cobro pendiente"><ReceiptText size={9} /></span>}</button>;
             })}
             {tables.map((table) => {
               const tableCounts = getOrderCounts(table.id);
@@ -1289,13 +1341,15 @@ function FloorPlan({
               const paymentBadgeLabel = [...new Set(tablePayments.map((request) => paymentMethodLabel(request.method)))].join(" · ");
               const tableConnected = tableIsConnected(table.id);
               const tableApprovalPending = tableNeedsApproval(table.id);
-              return <button key={`${activeFloor.id}-${table.id}`} data-orderable-key={`table:${table.id}`} className={`floor-table ${table.shape} ${tablePayments.length ? "has-payment-request" : ""} ${tableConnected ? "has-active-session" : ""} ${tableApprovalPending ? "has-pending-approval" : ""} ${selected === table.id ? "chosen" : ""}`} style={{ left: `${table.x}%`, top: `${table.y}%`, "--table-scale": table.scale } as CSSProperties} onPointerDown={editable ? (event) => startMovingTable(table.id, event) : undefined} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openOrderableFromKeyboard(table.id, null); } }} aria-label={`${table.name}, ${table.seats} sillas. ${tableCountLabel}${tableConnected ? ". Cliente conectado por QR" : ""}${tableApprovalPending ? ". Solicitud pendiente de aprobación" : ""}${tablePayments.length ? `. Solicitud de pago: ${paymentRequestLabel}` : ""}`}>
+              const tableSignals = signalsFor(table.id, null);
+              return <button key={`${activeFloor.id}-${table.id}`} data-orderable-key={`table:${table.id}`} className={`floor-table ${table.shape} ${tablePayments.length ? "has-payment-request" : ""} ${tableConnected ? "has-active-session" : ""} ${tableApprovalPending ? "has-pending-approval" : ""} ${selected === table.id ? "chosen" : ""}`} style={{ left: `${table.x}%`, top: `${table.y}%`, "--table-scale": table.scale } as CSSProperties} onPointerDown={editable ? (event) => startMovingTable(table.id, event) : undefined} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openOrderableFromKeyboard(table.id, null); } }} aria-label={`${table.name}, ${table.seats} sillas. ${tableCountLabel}${tableConnected ? ". Cliente conectado por QR" : ""}${tableApprovalPending ? ". Solicitud pendiente de aprobación" : ""}${tablePayments.length ? `. Solicitud de pago: ${paymentRequestLabel}` : ""}. ${signalDescription(tableSignals)}`}>
                 <span className="table-chairs">{table.chairAngles.map((angle, index) => {
                   const status = seatStatus(table.id, index);
                   const counts = getOrderCounts(table.id, index);
                   const seatCall = activeFloorWaiterCalls.find((call) => call.tableId === table.id && call.seatIndex === index);
                   const connected = seatIsConnected(table.id, index);
                   const approvalPending = seatNeedsApproval(table.id, index);
+                  const signals = signalsFor(table.id, index);
                   const countStatus = status !== "idle"
                     ? status
                     : counts.pending > 0
@@ -1306,9 +1360,9 @@ function FloorPlan({
                           ? "delivered"
                           : "idle";
                   const countLabel = `${counts.pending} pendientes, ${counts.voided} anulados, ${counts.delivered} entregados`;
-                  return <i key={index} data-orderable-key={`seat:${table.id}:${index}`} className={`seat-status-${countStatus} ${connected ? "seat-connected" : ""} ${approvalPending ? "seat-approval-request" : ""}`} role="button" tabIndex={0} aria-label={`Silla ${index + 1} de ${table.name}: ${seatCountStatusLabels[countStatus]}. ${countLabel}${connected ? ". Cliente conectado" : ""}${approvalPending ? ". Solicitud pendiente de aprobación" : ""}${seatCall ? `. Llamada al mesero de ${seatCall.callerName}.` : ""}`} title={`${approvalPending ? "Solicitud pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${seatCountStatusLabels[countStatus]}. ${countLabel}. ${seatCall ? `Llamada de ${seatCall.callerName}. ` : ""}${editable ? "Arrastra para mover; doble toque o clic para ver los pedidos." : "Doble toque o clic para ver los pedidos."}`} onPointerDown={editable ? (event) => startMovingChair(table.id, index, event) : undefined} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openOrderableFromKeyboard(table.id, index); } }} style={{ "--angle": `${angle}deg` } as CSSProperties}><span className="seat-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{seatCall && <span className="seat-waiter-call"><BellRing size={8} /><span>{seatCall.callerName}</span></span>}</i>;
+                  return <i key={index} data-orderable-key={`seat:${table.id}:${index}`} className={`seat-status-${countStatus} ${connected ? "seat-connected" : ""} ${approvalPending ? "seat-approval-request" : ""}`} role="button" tabIndex={0} aria-label={`Silla ${index + 1} de ${table.name}: ${seatCountStatusLabels[countStatus]}. ${countLabel}${connected ? ". Cliente conectado" : ""}${approvalPending ? ". Solicitud pendiente de aprobación" : ""}${seatCall ? `. Llamada al mesero de ${seatCall.callerName}.` : ""} ${signalDescription(signals)}`} title={`${approvalPending ? "Solicitud pendiente de aprobación. " : ""}${connected ? "Cliente conectado. " : ""}${seatCountStatusLabels[countStatus]}. ${countLabel}. ${seatCall ? `Llamada de ${seatCall.callerName}. ` : ""}${signalDescription(signals)}. ${editable ? "Arrastra para mover; doble toque o clic para ver los pedidos." : "Doble toque o clic para ver los pedidos."}`} onPointerDown={editable ? (event) => startMovingChair(table.id, index, event) : undefined} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openOrderableFromKeyboard(table.id, index); } }} style={{ "--angle": `${angle}deg` } as CSSProperties}><FloorEventSignals signals={signals} /><span className="seat-order-counts" aria-hidden="true"><span className="pending">{counts.pending}</span><span className="voided">{counts.voided}</span><span className="delivered">{counts.delivered}</span></span>{seatCall && <span className="seat-waiter-call"><BellRing size={8} /><span>{seatCall.callerName}</span></span>}</i>;
                 })}</span>
-                <span className={`table-center ${tableConnected ? "seat-connected" : ""} ${tableApprovalPending ? "approval-request" : ""}`}>{table.shape === "round" ? <span className="table-dot" /> : <Table2 size={19} strokeWidth={1.4} />}</span>
+                <span className={`table-center ${tableConnected ? "seat-connected" : ""} ${tableApprovalPending ? "approval-request" : ""}`}>{table.shape === "round" ? <span className="table-dot" /> : <Table2 size={19} strokeWidth={1.4} />}<FloorEventSignals signals={tableSignals} /></span>
                 <span className="table-label">{table.name}</span><span className="table-seat-count"><Armchair size={11} /> {table.seats}</span>
                 <span className="table-order-counts" title={tableCountLabel} aria-hidden="true"><i className="pending">{tableCounts.pending}</i><i className="voided">{tableCounts.voided}</i><i className="delivered">{tableCounts.delivered}</i></span>
                 {tablePayments.length > 0 && <span className="table-payment-request" title={`Cobro solicitado: ${paymentRequestLabel}`}><span aria-hidden="true">$</span>{paymentBadgeLabel}</span>}
@@ -1317,7 +1371,7 @@ function FloorPlan({
             })}
             <div className="floor-scale">5 m</div>
           </div>
-          <div className="canvas-legend"><span><i className="legend-table" /> Mesa disponible</span><span><i className="legend-selected" /> Seleccionada</span><span><Armchair size={14} /> Sillas</span><span><i className="seat-status-dot pending" /> Sin entregar</span><span><i className="seat-status-dot voided" /> Anulado</span><span><i className="seat-status-dot delivered" /> Entregado</span><span><i className="seat-status-dot cooking" /> Preparando</span><span><i className="seat-status-dot ready" /> Listo</span><span><i className="seat-status-dot connected" /> Cliente conectado</span><span><i className="seat-status-dot approval" /> Requiere aprobación</span><span><DoorOpen size={14} /> Entrada</span></div>
+          <div className="canvas-legend"><span><i className="legend-table" /> Mesa disponible</span><span><i className="legend-selected" /> Seleccionada</span><span><Armchair size={14} /> Sillas</span><span><i className="seat-status-dot pending" /> Sin entregar</span><span><i className="seat-status-dot voided" /> Anulado</span><span><i className="seat-status-dot delivered" /> Entregado</span><span><i className="seat-status-dot cooking" /> Preparando</span><span><i className="seat-status-dot ready" /> Listo</span><span><i className="seat-status-dot connected" /> Cliente conectado</span><span><i className="seat-status-dot approval" /> Requiere aprobación</span><span><b>QR</b> Lectura reciente</span><span><b>!</b> Llamada pendiente</span><span><b>C</b> Cambio de preparación</span><span><DoorOpen size={14} /> Entrada</span></div>
         </section>
 
         <aside className="floor-side-panel">
@@ -1390,8 +1444,8 @@ function FloorPlan({
             onReviewed={onPaymentReviewed}
           />}
           {(selectedTable || selectedBarChair || activeLooseChair) && selectedTarget && <section className="floor-session-card">
-            <div><span className={`session-status-dot ${selectedSession?.status === "open" ? "open" : ""}`} /><span><strong>{selectedSession?.approvalStatus === "pending" ? "Acceso pendiente" : selectedSession?.status === "open" ? "Sesión abierta" : selectedSession?.status === "closed" ? "Sesión cerrada" : "Sin sesión iniciada"}</strong><small>{selectedSession?.approvalStatus === "pending" ? `Esperando aprobación de ${selectedSession.customerName || "el cliente"}.` : selectedSession?.status === "open" ? "Los teléfonos con este QR pueden pedir." : "El QR no aceptará pedidos hasta iniciar una sesión."}</small></span></div>
-            {canManageSessions && <button className="button button-outline" disabled={sessionUpdating} onClick={() => void updateSession(selectedSession?.status === "open" ? "close" : "open")}>{sessionUpdating ? "Actualizando…" : selectedSession?.status === "open" ? "Cerrar sesión" : selectedSession?.status === "closed" ? "Abrir nueva sesión" : "Iniciar sesión"}</button>}
+            <div><span className={`session-status-dot ${selectedSession?.status === "open" && !selectedBlocked ? "open" : ""}`} /><span><strong>{selectedBlocked ? "Ubicación no habilitada" : selectedSession?.approvalStatus === "pending" ? "Acceso pendiente" : selectedSession?.status === "open" ? "Sesión abierta" : selectedSession?.status === "closed" ? "Sesión cerrada" : "Sin sesión iniciada"}</strong><small>{selectedBlocked ? tableBlocked && selectedSeatIndex !== null ? "Habilita primero la mesa completa." : "El QR no aceptará solicitudes hasta habilitar esta ubicación." : selectedSession?.approvalStatus === "pending" ? `Esperando aprobación de ${selectedSession.customerName || "el cliente"}.` : selectedSession?.status === "open" ? "Los teléfonos con este QR pueden pedir." : "El cliente puede solicitar acceso con el QR."}</small></span></div>
+            {canManageSessions && <button className="button button-outline" disabled={sessionUpdating || Boolean(tableBlocked && selectedSeatIndex !== null)} onClick={() => void updateSession(!selectedBlocked && selectedSession?.status === "open" ? "close" : "open")}>{sessionUpdating ? "Actualizando…" : selectedBlocked ? "Habilitar ubicación" : selectedSession?.status === "open" ? "Cerrar sesión" : selectedSession?.status === "closed" ? "Abrir nueva sesión" : "Iniciar sesión"}</button>}
             {sessionError && <p className="form-error" role="alert">{sessionError}</p>}
           </section>}
           {editable && floors.length > 1 && <button className="button button-light remove-floor-button" onClick={removeFloor}><Trash2 size={14} /> Eliminar este piso</button>}
@@ -1429,18 +1483,18 @@ function FloorPlan({
                   const itemStatusLabel = approvalStatus === "rejected"
                     ? "Rechazado · sin cobro"
                     : approvalStatus === "pending"
-                      ? "Pendiente de aprobación"
+                      ? item.fulfillment === "waiter" ? "Pendiente de aprobación · entrega directa por el mesero" : "Pendiente de aprobación · se enviará a cocina"
+                      : item.status === "delivered"
+                        ? "Entregado"
                       : item.fulfillment === "waiter"
-                        ? "Entrega del mesero"
+                        ? "El mesero puede entregarlo directamente; no pasa por cocina"
                         : item.status === "cooking"
                           ? "Preparando en cocina"
                           : item.status === "ready"
                             ? `Listo${item.readyAt ? ` · ${new Date(item.readyAt).toLocaleTimeString("es-CR", { hour: "2-digit", minute: "2-digit" })}` : ""}${item.readyBy ? ` · ${item.readyBy}` : ""}`
                             : item.status === "waiting"
                               ? "Por entregar"
-                            : item.status === "delivered"
-                              ? "Entregado"
-                              : "Enviado a cocina";
+                            : "Enviado a cocina";
                   return <div className={`floor-order-item ${approvalStatus}`} key={item.id}>
                     <div className="floor-order-item-description"><span>{item.quantity}× {item.name}</span><small>{itemStatusLabel}</small>{approvalStatus === "rejected" && item.approvalReason && <small className="floor-order-item-reason">{item.approvalReason}</small>}</div>
                     <div className="floor-order-item-actions">

@@ -13,7 +13,9 @@ class TableAccess(models.Model):
     seat_index = models.PositiveSmallIntegerField(null=True, blank=True)
     token = models.CharField(max_length=64, unique=True)
     enabled = models.BooleanField(default=True)
+    accepting_guests = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    last_scanned_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -73,6 +75,8 @@ class TableSession(models.Model):
 class GuestTablePresence(models.Model):
     client_id = models.UUIDField(unique=True)
     session = models.ForeignKey(TableSession, on_delete=models.PROTECT, related_name="guest_clients")
+    cancelled = models.BooleanField(default=False)
+    customer_name = models.CharField(max_length=80, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
 
@@ -230,6 +234,7 @@ class OrderItem(models.Model):
         related_name="ready_restaurant_order_items",
     )
     ready_at = models.DateTimeField(null=True, blank=True)
+    preparation_changed_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     delivered_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -243,6 +248,38 @@ class OrderItem(models.Model):
 
     def __str__(self):
         return f"{self.quantity}× {self.name}"
+
+
+class CashRegister(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=Q(id=1), name="orders_single_cash_register")]
+
+
+class CashSession(models.Model):
+    is_open = models.BooleanField(default=True)
+    opening_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    opened_at = models.DateTimeField(auto_now_add=True)
+    opened_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="opened_cash_sessions")
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="closed_cash_sessions")
+    counted_cash = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    expected_cash = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    expenses_total = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    product_cost_total = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+
+    class Meta:
+        ordering = ["-opened_at"]
+        constraints = [models.UniqueConstraint(fields=["is_open"], condition=Q(is_open=True), name="orders_one_open_cash_session")]
+
+
+class CashWithdrawal(models.Model):
+    session = models.ForeignKey(CashSession, on_delete=models.PROTECT, related_name="withdrawals")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    reason = models.CharField(max_length=200)
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="cash_withdrawals")
 
 
 class Payment(models.Model):
@@ -266,6 +303,7 @@ class Payment(models.Model):
         blank=True,
         related_name="recorded_restaurant_payments",
     )
+    cash_session = models.ForeignKey(CashSession, on_delete=models.PROTECT, null=True, blank=True, related_name="payments")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

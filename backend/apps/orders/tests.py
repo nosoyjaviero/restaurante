@@ -9,12 +9,13 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.common.models import FinancialAuditEvent
-from apps.menu.models import DailyProductStock, DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct, ProductIngredient, ProductReview, ProductView
+from apps.menu.models import DailyProductStock, DemoSale, Ingredient, InventoryBatch, InventoryMovement, MenuCategory, MenuProduct, ProductIngredient, ProductReview, ProductView
 from apps.restaurants.models import BusinessProfile
 from apps.floorplan.models import FloorPlanConfiguration
+from apps.expenses.models import Expense, ExpenseCategory, MovementKind
 
 from .views import _create_order, _item_action_qr, _order_amounts
-from .models import GuestTablePresence, Order, OrderItem, Payment, PaymentReceipt, TableAccess, TableSession
+from .models import CashSession, GuestTablePresence, Order, OrderItem, Payment, PaymentReceipt, TableAccess, TableSession
 
 
 User = get_user_model()
@@ -67,6 +68,7 @@ class KitchenWorkspaceTests(TestCase):
         self.assertEqual(order["total"], 0)
 
     def test_kitchen_user_can_advance_kitchen_items_but_not_waiter_items(self):
+        self.assertFalse(self.client.get("/api/orders/").json()["orders"][0]["items"][0]["recentPreparationChange"])
         response = self.client.patch(
             f"/api/orders/items/{self.kitchen_item.pk}/",
             data=json.dumps({"status": OrderItem.Status.COOKING}),
@@ -76,6 +78,20 @@ class KitchenWorkspaceTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.kitchen_item.refresh_from_db()
         self.assertEqual(self.kitchen_item.status, OrderItem.Status.COOKING)
+        changed_at = self.kitchen_item.preparation_changed_at
+        self.assertIsNotNone(changed_at)
+        self.assertTrue(self.client.get("/api/orders/").json()["orders"][0]["items"][0]["recentPreparationChange"])
+        repeated = self.client.patch(
+            f"/api/orders/items/{self.kitchen_item.pk}/",
+            data=json.dumps({"status": OrderItem.Status.COOKING}),
+            content_type="application/json",
+        )
+        self.assertEqual(repeated.status_code, 200)
+        self.kitchen_item.refresh_from_db()
+        self.assertEqual(self.kitchen_item.preparation_changed_at, changed_at)
+        self.kitchen_item.preparation_changed_at = timezone.now() - timedelta(seconds=21)
+        self.kitchen_item.save(update_fields=["preparation_changed_at"])
+        self.assertFalse(self.client.get("/api/orders/").json()["orders"][0]["items"][0]["recentPreparationChange"])
         waiter_response = self.client.patch(
             f"/api/orders/items/{self.waiter_item.pk}/",
             data=json.dumps({"status": OrderItem.Status.COOKING}),
@@ -102,6 +118,7 @@ class KitchenWorkspaceTests(TestCase):
         self.assertEqual(started.status_code, 200, started.content)
         self.kitchen_item.refresh_from_db()
         self.assertEqual(self.kitchen_item.status, OrderItem.Status.COOKING)
+        self.assertTrue(self.client.get("/api/orders/").json()["orders"][0]["items"][0]["recentPreparationChange"])
 
         replayed = self.client.post(
             "/api/orders/items/scan/",
@@ -121,6 +138,7 @@ class KitchenWorkspaceTests(TestCase):
         self.assertEqual(self.kitchen_item.ready_source, OrderItem.ReadySource.KITCHEN)
         self.assertEqual(self.kitchen_item.ready_by, self.user)
         self.assertIsNotNone(self.kitchen_item.ready_at)
+        self.assertIsNotNone(self.kitchen_item.preparation_changed_at)
 
     def test_waiter_can_mark_a_kitchen_item_ready_without_scanning_and_is_recorded(self):
         waiter = User.objects.create_user("waiter", password="long-test-password", is_staff=True)
@@ -562,6 +580,44 @@ class ProductAnalyticsTests(TestCase):
         self.assertEqual(public_reviews.status_code, 200, public_reviews.content)
         self.assertEqual(public_reviews.json()["averageRating"], 5)
         self.assertEqual(public_reviews.json()["reviews"][0]["comment"], "Excelente.")
+        self.assertEqual(public_reviews.json()["reviews"][0]["displayName"], "")
+        self.assertEqual(self.client.get(f"/api/orders/guest/product-reviews/{query}").json()["products"][0]["comment"], "Excelente.")
+
+        updated = self.client.post(
+            "/api/orders/guest/product-reviews/",
+            data=json.dumps({
+                "qrToken": self.access.token,
+                "clientId": str(self.client_id),
+                "productId": self.product.pk,
+                "customerName": "María",
+                "rating": 4,
+                "comment": "Muy bueno.",
+                "displayName": "Mari",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()["review"]["displayName"], "Mari")
+        public_review = self.client.get(f"/api/menu/products/{self.product.pk}/reviews/").json()["reviews"][0]
+        self.assertEqual((public_review["displayName"], public_review["comment"]), ("Mari", "Muy bueno."))
+        eligible_review = self.client.get(f"/api/orders/guest/product-reviews/{query}").json()["products"][0]
+        self.assertEqual((eligible_review["displayName"], eligible_review["rating"]), ("Mari", 4))
+
+        invalid = self.client.post(
+            "/api/orders/guest/product-reviews/",
+            data=json.dumps({
+                "qrToken": self.access.token,
+                "clientId": str(self.client_id),
+                "productId": self.product.pk,
+                "customerName": "María",
+                "rating": 5,
+                "comment": "Bien",
+                "displayName": "x" * 81,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(ProductReview.objects.get().display_name, "Mari")
 
     def test_unpaid_product_cannot_be_reviewed(self):
         response = self.client.post(
@@ -709,6 +765,7 @@ class OrderItemReviewTests(TestCase):
 class SavedReceiptTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("cashier", password="long-test-password", is_staff=True)
+        CashSession.objects.create(opening_amount=0, opened_by=self.user)
         grant(self.user, "view_payments", "manage_payments", "manage_orders")
         self.client.force_login(self.user)
         order = Order.objects.create(
@@ -751,7 +808,7 @@ class SavedReceiptTests(TestCase):
                 "customer": "",
                 "method": "cash",
                 "amount": 1230,
-                "details": {"amountReceived": 1230},
+                "details": {"amountReceived": 1500},
             }),
             content_type="application/json",
         )
@@ -763,6 +820,7 @@ class SavedReceiptTests(TestCase):
         self.assertEqual(receipt_data["number"], receipt.number)
         self.assertEqual(receipt.snapshot["documentTitle"], "Comprobante de venta")
         self.assertEqual(receipt.snapshot["summary"]["total"], "1230.00")
+        self.assertEqual(receipt.snapshot["payments"][0]["details"], {"amountReceived": "1500.00", "change": "270.00"})
         self.assertEqual(receipt.snapshot["business"]["cedulaJuridica"], "3101123456")
         self.assertEqual(receipt.snapshot["location"], {"floorName": "Salón", "tableName": "Mesa 1"})
         self.assertEqual(receipt.snapshot["exchangeRate"]["usdToCrc"], "510.2500")
@@ -774,6 +832,15 @@ class SavedReceiptTests(TestCase):
         archive_response = self.client.get("/api/orders/receipts/")
         self.assertEqual(archive_response.status_code, 200)
         self.assertEqual(archive_response.json()["receipts"][0]["id"], receipt.pk)
+        self.assertEqual(archive_response.json()["receipts"][0]["snapshot"], receipt_data["snapshot"])
+
+    def test_cash_payment_requires_a_valid_recorded_amount(self):
+        payload = {"floorId": "main", "tableId": 1, "customer": "", "method": "cash", "amount": 1230}
+        for details in ({}, {"amountReceived": "1229"}, {"amountReceived": "1230.001"}, {"amountReceived": True}):
+            with self.subTest(details=details):
+                response = self.client.post("/api/orders/payments/", data=json.dumps({**payload, "details": details}), content_type="application/json")
+                self.assertEqual(response.status_code, 400, response.content)
+        self.assertFalse(Payment.objects.exists())
 
     def test_counter_sale_also_saves_a_receipt(self):
         category = MenuCategory.objects.create(name="Bebidas prueba")
@@ -798,10 +865,161 @@ class SavedReceiptTests(TestCase):
         self.assertTrue(response.json()["receipt"]["isFinal"])
         self.assertEqual(PaymentReceipt.objects.count(), 1)
 
+    def test_counter_sinpe_and_card_need_no_details_but_table_payments_still_do(self):
+        category = MenuCategory.objects.create(name="Bebidas POS")
+        product = MenuProduct.objects.create(category=category, name="Agua POS", price=Decimal("800.00"))
+        for method in ("sinpe", "card"):
+            with self.subTest(method=method):
+                response = self.client.post("/api/orders/counter/", data=json.dumps({
+                    "items": [{"productId": product.pk, "quantity": 1}],
+                    "method": method,
+                    "details": {},
+                }), content_type="application/json")
+                self.assertEqual(response.status_code, 201, response.content)
+                self.assertEqual(response.json()["payment"]["details"], {})
+                self.assertEqual(Payment.objects.get(pk=response.json()["payment"]["id"]).details, {})
+                table_response = self.client.post("/api/orders/payments/", data=json.dumps({
+                    "floorId": "main", "tableId": 1, "customer": "", "method": method,
+                    "amount": 1230, "details": {},
+                }), content_type="application/json")
+                self.assertEqual(table_response.status_code, 400, table_response.content)
+
+
+class CashRegisterWorkflowTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_superuser("cash-owner", password="long-test-password")
+        self.client.force_login(self.user)
+        category = MenuCategory.objects.create(name="Caja")
+        self.product = MenuProduct.objects.create(category=category, name="Plato", price=Decimal("1000.00"))
+
+    def post_json(self, path, payload):
+        return self.client.post(path, data=json.dumps(payload), content_type="application/json")
+
+    def cash(self, **payload):
+        return self.post_json("/api/orders/cash-register/", payload)
+
+    def order(self, **extra):
+        return self.post_json("/api/orders/counter/", {
+            "customer": "Ana",
+            "items": [{"productId": self.product.pk, "quantity": 1}],
+            **extra,
+        })
+
+    def test_deferred_order_delivery_payment_and_cash_close(self):
+        blocked = self.order(method="cash", details={"amountReceived": 1000})
+        self.assertEqual(blocked.status_code, 400)
+        self.assertEqual(Order.objects.count(), 0)
+        created = self.order(deferred=True)
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertIsNone(created.json()["payment"])
+        order_id = created.json()["order"]["id"]
+        self.assertEqual(len(self.client.get("/api/orders/counter/").json()["pendingOrders"]), 1)
+
+        self.assertEqual(self.cash(action="open", openingAmount="500").status_code, 200)
+        self.assertEqual(self.cash(action="close", countedCash="500").status_code, 409)
+        early = self.post_json(f"/api/orders/counter/{order_id}/pay/", {"method": "cash", "details": {"amountReceived": 1000}})
+        self.assertEqual(early.status_code, 409)
+        item = OrderItem.objects.get(order_id=order_id)
+        item.status = OrderItem.Status.READY
+        item.save(update_fields=["status"])
+        delivered = self.client.patch(f"/api/orders/items/{item.pk}/", data=json.dumps({"status": "delivered"}), content_type="application/json")
+        self.assertEqual(delivered.status_code, 200)
+        paid = self.post_json(f"/api/orders/counter/{order_id}/pay/", {"method": "cash", "details": {"amountReceived": 1500}})
+        self.assertEqual(paid.status_code, 201, paid.content)
+        self.assertEqual(self.client.get("/api/orders/counter/").json()["pendingOrders"], [])
+        self.assertEqual(self.post_json(f"/api/orders/counter/{order_id}/pay/", {"method": "card", "details": {}}).status_code, 409)
+        self.assertEqual(self.cash(action="withdraw", amount="200", reason="Compra menor").status_code, 200)
+        closed = self.cash(action="close", countedCash="1250")
+        self.assertEqual(closed.status_code, 200, closed.content)
+        self.assertEqual(closed.json()["session"]["expectedCash"], 1300)
+        self.assertEqual(closed.json()["session"]["difference"], -50)
+        self.assertEqual(len(self.client.get("/api/orders/cash-register/").json()["history"]), 1)
+        self.assertTrue(Payment.objects.get().cash_session_id)
+
+    def test_cash_open_validation_and_noncash_totals(self):
+        self.assertEqual(self.cash(action="open", openingAmount="-1").status_code, 400)
+        self.assertEqual(self.cash(action="open", openingAmount="100.001").status_code, 400)
+        self.assertEqual(self.cash(action="open", openingAmount="100").status_code, 200)
+        self.assertEqual(self.cash(action="open", openingAmount="100").status_code, 409)
+        self.assertEqual(self.cash(action="withdraw", amount="101", reason="Prueba").status_code, 400)
+        self.assertEqual(self.cash(action="withdraw", amount="1", reason=" ").status_code, 400)
+        self.assertEqual(self.order(method="card", details={}).status_code, 201)
+        state = self.client.get("/api/orders/cash-register/").json()["current"]
+        self.assertEqual(state["totals"]["card"], 1000)
+        self.assertEqual(state["expectedCash"], 100)
+        self.assertEqual(self.cash(action="close", countedCash="100").status_code, 200)
+
+    def test_closure_snapshots_daily_expenses_and_paid_product_cost(self):
+        ingredient = Ingredient.objects.create(name="Arroz", base_unit="g", average_unit_cost=Decimal("2"))
+        ProductIngredient.objects.create(product=self.product, ingredient=ingredient, quantity_per_item=10)
+        InventoryMovement.objects.create(ingredient=ingredient, kind="purchase", quantity_change=100, total_cost=200)
+        category, _ = ExpenseCategory.objects.get_or_create(name="Servicios", kind=MovementKind.EXPENSE)
+        expense = Expense.objects.create(category=category, kind=MovementKind.EXPENSE, description="Luz", amount=150, date=timezone.localdate())
+        Expense.objects.create(category=category, kind=MovementKind.EXPENSE, description="Ayer", amount=300, date=timezone.localdate() - timedelta(days=1))
+        Expense.objects.create(category=category, kind=MovementKind.EXPENSE, description="Anulado", amount=50, is_voided=True)
+        self.assertEqual(self.cash(action="open", openingAmount="100").status_code, 200)
+        self.assertEqual(self.order(method="card", details={}).status_code, 201)
+        self.assertEqual(self.order(method="sinpe", details={}).status_code, 201)
+        closed = self.cash(action="close", countedCash="100")
+        self.assertEqual(closed.status_code, 200, closed.content)
+        result = closed.json()["session"]
+        self.assertEqual((result["totals"]["card"], result["totals"]["sinpe"]), (1000, 1000))
+        self.assertEqual((result["expensesTotal"], result["productCostTotal"], result["expectedCash"]), (150, 40, 100))
+        expense.amount = 999
+        expense.save()
+        history = self.client.get("/api/orders/cash-register/").json()["history"][0]
+        self.assertEqual((history["expensesTotal"], history["productCostTotal"]), (150, 40))
+
+    def test_close_rejects_a_different_cash_session(self):
+        first = self.cash(action="open", openingAmount="100").json()["session"]["id"]
+        self.assertEqual(self.cash(action="close", sessionId=str(first), countedCash="100").status_code, 200)
+        second = self.cash(action="open", openingAmount="200").json()["session"]["id"]
+        rejected = self.cash(action="close", sessionId=str(first), countedCash="100")
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(self.client.get("/api/orders/cash-register/").json()["current"]["id"], second)
+
+    def test_cash_operations_require_permissions(self):
+        self.client.logout()
+        self.assertEqual(self.client.get("/api/orders/cash-register/").status_code, 401)
+        self.assertEqual(self.cash(action="open", openingAmount="0").status_code, 401)
+        user = User.objects.create_user("viewer", password="long-test-password")
+        grant(user, "view_payments")
+        self.client.force_login(user)
+        self.assertEqual(self.client.get("/api/orders/cash-register/").status_code, 200)
+        self.assertEqual(self.cash(action="open", openingAmount="0").status_code, 403)
+
+    def test_cash_viewer_cannot_see_expenses_or_product_cost_without_permissions(self):
+        self.cash(action="open", openingAmount="0")
+        user = User.objects.create_user("cash-viewer", password="long-test-password")
+        grant(user, "view_payments")
+        self.client.force_login(user)
+        current = self.client.get("/api/orders/cash-register/").json()["current"]
+        self.assertIsNone(current["expensesTotal"])
+        self.assertIsNone(current["productCostTotal"])
+
+    def test_old_cash_closure_without_snapshot_does_not_invent_totals(self):
+        CashSession.objects.create(opening_amount=0, opened_by=self.user, is_open=False, closed_at=timezone.now())
+        history = self.client.get("/api/orders/cash-register/").json()["history"][0]
+        self.assertIsNone(history["expensesTotal"])
+        self.assertIsNone(history["productCostTotal"])
+
+    def test_table_payments_require_an_open_cash_session(self):
+        order = Order.objects.create(floor_id="main", floor_name="Salón", table_id=1, table_name="Mesa 1", customer="Ana")
+        OrderItem.objects.create(order=order, name="Plato", quantity=1, unit_price=Decimal("1000.00"))
+        payload = {"floorId": "main", "tableId": 1, "customer": "", "method": "cash", "amount": 1000, "details": {"amountReceived": 1000}}
+        denied = self.post_json("/api/orders/payments/", payload)
+        self.assertEqual(denied.status_code, 400)
+        self.assertEqual(Payment.objects.count(), 0)
+        self.assertEqual(self.cash(action="open", openingAmount="0").status_code, 200)
+        accepted = self.post_json("/api/orders/payments/", payload)
+        self.assertEqual(accepted.status_code, 201, accepted.content)
+        self.assertEqual(Payment.objects.get().cash_session_id, CashSession.objects.get(is_open=True).pk)
+
 
 class PaidOrderInventoryTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("inventory-cashier", password="long-test-password", is_staff=True)
+        CashSession.objects.create(opening_amount=0, opened_by=self.user)
         grant(self.user, "view_payments", "manage_payments", "manage_orders")
         self.client.force_login(self.user)
         self.ingredient = Ingredient.objects.create(
@@ -845,6 +1063,7 @@ class PaidOrderInventoryTests(TestCase):
                 "customer": "",
                 "method": "cash",
                 "amount": amount,
+                "details": {"amountReceived": amount},
             }),
             content_type="application/json",
         )
@@ -882,6 +1101,44 @@ class PaidOrderInventoryTests(TestCase):
         self.assertEqual(Payment.objects.count(), 0)
         self.assertFalse(InventoryMovement.objects.filter(kind=InventoryMovement.Kind.SALE, order_item_id__isnull=False).exists())
 
+    def test_paid_order_consumes_earliest_usable_batch_and_never_expired(self):
+        today = timezone.localdate()
+        expired = InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=100, remaining_quantity=100, expires_on=today - timedelta(days=1))
+        early = InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=150, remaining_quantity=150, expires_on=today)
+        later = InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=250, remaining_quantity=250, expires_on=today + timedelta(days=5))
+        response = self.make_payment(2000)
+        self.assertEqual(response.status_code, 201, response.content)
+        for batch in (expired, early, later):
+            batch.refresh_from_db()
+        self.assertEqual((expired.remaining_quantity, early.remaining_quantity, later.remaining_quantity), (100, 0, 200))
+
+    def test_paid_order_consumes_dated_batches_before_undated_and_untracked_stock(self):
+        undated = InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=150, remaining_quantity=150)
+        dated = InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=100, remaining_quantity=100, expires_on=timezone.localdate())
+        response = self.make_payment(2000)
+        self.assertEqual(response.status_code, 201, response.content)
+        dated.refresh_from_db()
+        undated.refresh_from_db()
+        self.assertEqual(dated.remaining_quantity, 0)
+        self.assertEqual(undated.remaining_quantity, 50)
+
+    def test_expired_batches_cannot_be_used_and_payment_rolls_back(self):
+        InventoryBatch.objects.create(ingredient=self.ingredient, initial_quantity=400, remaining_quantity=400, expires_on=timezone.localdate() - timedelta(days=1))
+        response = self.make_payment(2000)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("vencidos", response.json()["error"])
+        self.assertEqual(Payment.objects.count(), 0)
+        self.assertFalse(InventoryMovement.objects.filter(kind=InventoryMovement.Kind.SALE).exists())
+        category = MenuCategory.objects.create(name="Panadería")
+        product = MenuProduct.objects.create(category=category, name="Pan", price=1000)
+        ProductIngredient.objects.create(product=product, ingredient=self.ingredient, quantity_per_item=200)
+        response = self.client.post(
+            "/api/orders/counter/", data=json.dumps({"customer": "Ana", "items": [{"productId": product.pk, "quantity": 1}], "deferred": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("sin vencer", response.json()["error"])
+
     def test_counter_sale_snapshots_and_consumes_product_recipe(self):
         category = MenuCategory.objects.create(name="Panadería")
         product = MenuProduct.objects.create(category=category, name="Galleta", price=Decimal("1000.00"))
@@ -914,6 +1171,7 @@ class PaidOrderInventoryTests(TestCase):
 class PaidTableSessionRolloverTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("session-cashier", password="long-test-password", is_staff=True)
+        CashSession.objects.create(opening_amount=0, opened_by=self.user)
         grant(self.user, "view_payments", "manage_payments")
         self.client.force_login(self.user)
         table_access = TableAccess.objects.create(
@@ -994,12 +1252,15 @@ class PaidTableSessionRolloverTests(TestCase):
             all(session.pk not in {old.pk for old in self.old_sessions} for session in open_sessions)
         )
 
-    def test_partial_payment_keeps_the_current_sessions_open(self):
+    def test_paid_and_delivered_session_closes_while_other_session_stays_open(self):
         response = self.pay(1000)
 
         self.assertEqual(response.status_code, 201, response.content)
-        self.assertFalse(response.json()["sessionReset"])
-        self.assertTrue(all(session.status == TableSession.Status.OPEN for session in self.old_sessions))
+        self.assertTrue(response.json()["sessionReset"])
+        self.old_sessions[0].refresh_from_db()
+        self.old_sessions[1].refresh_from_db()
+        self.assertEqual(self.old_sessions[0].status, TableSession.Status.CLOSED)
+        self.assertEqual(self.old_sessions[1].status, TableSession.Status.OPEN)
         self.assertEqual(
             TableSession.objects.filter(
                 access__floor_id="main",
@@ -1008,6 +1269,27 @@ class PaidTableSessionRolloverTests(TestCase):
             ).count(),
             2,
         )
+
+    def test_paid_session_stays_open_until_its_order_is_delivered(self):
+        self.first_order.items.update(status=OrderItem.Status.READY)
+        response = self.pay(1000)
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertFalse(response.json()["sessionReset"])
+        for session in self.old_sessions:
+            session.refresh_from_db()
+            self.assertEqual(session.status, TableSession.Status.OPEN)
+
+    def test_settling_another_session_does_not_close_a_new_access_request(self):
+        self.assertEqual(self.pay(1000).status_code, 201)
+        new_session = TableSession.objects.get(access=self.old_sessions[0].access, status=TableSession.Status.OPEN)
+        new_session.guest_name = "Ana"
+        new_session.approval_status = TableSession.ApprovalStatus.PENDING
+        new_session.save(update_fields=["guest_name", "approval_status"])
+
+        self.assertEqual(self.pay(2000).status_code, 201)
+        new_session.refresh_from_db()
+        self.assertEqual(new_session.status, TableSession.Status.OPEN)
+        self.assertEqual(new_session.approval_status, TableSession.ApprovalStatus.PENDING)
 
 
 class OrderFulfillmentRoutingTests(TestCase):
@@ -1051,6 +1333,7 @@ class OrderHistoryCorrectionTests(TestCase):
             "owner@example.test",
             "long-test-password",
         )
+        CashSession.objects.create(opening_amount=0, opened_by=self.owner)
         self.client.force_login(self.owner)
         self.order = Order.objects.create(
             floor_id="main",
@@ -1077,6 +1360,7 @@ class OrderHistoryCorrectionTests(TestCase):
                 "customer": "",
                 "method": "cash",
                 "amount": 2500,
+                "details": {"amountReceived": 2500},
             }),
             content_type="application/json",
         )
@@ -1139,6 +1423,7 @@ class OrderHistoryCorrectionTests(TestCase):
                 "customer": "",
                 "method": "cash",
                 "amount": 2500,
+                "details": {"amountReceived": 2500},
             }),
             content_type="application/json",
         )

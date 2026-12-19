@@ -9,7 +9,7 @@ type CustomerTable = OrderTarget & { seats: number; seatIndex?: number | null };
 type ProductReviewsSummary = {
   averageRating: number;
   reviewCount: number;
-  reviews: { rating: number; comment: string; createdAt: string }[];
+  reviews: { rating: number; comment: string; displayName: string; createdAt: string }[];
 };
 type EligibleProductReview = {
   productId: string;
@@ -17,6 +17,7 @@ type EligibleProductReview = {
   customerName: string;
   rating: number | null;
   comment: string;
+  displayName: string;
 };
 type Props = {
   categories: MenuCategory[];
@@ -28,14 +29,16 @@ type Props = {
   sessionId: string;
   qrToken: string;
   sessionStatus: "loading" | "not_started" | "requesting" | "awaiting_approval" | "rejected" | "open" | "closed" | "unavailable";
+  locationEnabled: boolean;
   accessRequestName: string;
-  finalReceipt: GuestPaymentReceipt | null;
+  receipts: GuestPaymentReceipt[];
   requireOrderApproval: boolean;
   waiterCall: WaiterCallInfo | null;
   businessName: string;
   logoUrl: string;
   onPlaceOrder: (target: OrderTarget, customer: string, lines: CartLine[]) => Promise<boolean>;
   onRequestAccess: (customerName: string) => Promise<void>;
+  onCancelAccess: () => Promise<void>;
   onCallWaiter: (callerName: string, seatIndex: number | null) => Promise<void>;
   onRequestPayment: (input: {
     customer: string;
@@ -49,7 +52,7 @@ type Props = {
   onRecordProductView: (productId: string, action: "start" | "heartbeat" | "stop", customerName: string) => Promise<void>;
   onGetProductReviews: (productId: string) => Promise<ProductReviewsSummary>;
   onGetEligibleReviews: () => Promise<{ products: EligibleProductReview[] }>;
-  onSubmitProductReview: (productId: string, customerName: string, rating: number, comment: string) => Promise<unknown>;
+  onSubmitProductReview: (productId: string, customerName: string, rating: number, comment: string, displayName: string) => Promise<unknown>;
   orderError: string;
   theme: "light" | "dark";
   showBack: boolean;
@@ -90,7 +93,7 @@ function ProductImageGallery({ images, emoji, name, className }: { images: strin
   </div>;
 }
 
-function CustomerMenu({ categories, products, pricing, orders, members, table, sessionId, qrToken, sessionStatus, accessRequestName, finalReceipt, requireOrderApproval, waiterCall, businessName, logoUrl, onPlaceOrder, onRequestAccess, onCallWaiter, onRequestPayment, onGetPaymentRequest, onRecordProductView, onGetProductReviews, onGetEligibleReviews, onSubmitProductReview, orderError, theme, showBack, onToggleTheme, onClose }: Props) {
+function CustomerMenu({ categories, products, pricing, orders, members, table, sessionId, qrToken, sessionStatus, locationEnabled, accessRequestName, receipts, requireOrderApproval, waiterCall, businessName, logoUrl, onPlaceOrder, onRequestAccess, onCancelAccess, onCallWaiter, onRequestPayment, onGetPaymentRequest, onRecordProductView, onGetProductReviews, onGetEligibleReviews, onSubmitProductReview, orderError, theme, showBack, onToggleTheme, onClose }: Props) {
   const { formatMoney } = useCurrency();
   const [cart, setCart] = useState<Record<string, number>>({});
   const [liked, setLiked] = useState<string[]>([]);
@@ -101,6 +104,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
   const [identityConfirmed, setIdentityConfirmed] = useState(false);
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
   const [requestingAccess, setRequestingAccess] = useState(false);
+  const [cancellingAccess, setCancellingAccess] = useState(false);
   const [orderConfirmationOpen, setOrderConfirmationOpen] = useState(false);
   const [sentOrderApproved, setSentOrderApproved] = useState(false);
   const [paymentScope, setPaymentScope] = useState<PaymentRequestScope>("customer");
@@ -128,9 +132,11 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
   const [productReviewsError, setProductReviewsError] = useState("");
   const [reviewScreenOpen, setReviewScreenOpen] = useState(false);
   const [eligibleReviews, setEligibleReviews] = useState<EligibleProductReview[]>([]);
+  const [savedReviews, setSavedReviews] = useState<Record<string, EligibleProductReview>>({});
   const [eligibleReviewsLoading, setEligibleReviewsLoading] = useState(false);
   const [eligibleReviewsError, setEligibleReviewsError] = useState("");
   const [savingReviewKey, setSavingReviewKey] = useState("");
+  const [reconnecting, setReconnecting] = useState(false);
   const [activeGuestSection, setActiveGuestSection] = useState<"menu" | "offers" | "order" | "shared">("menu");
   const [introCollapsed, setIntroCollapsed] = useState(() => window.matchMedia("(max-width: 560px)").matches);
   const feedScrollRef = useRef<HTMLElement>(null);
@@ -459,6 +465,20 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
     }
   };
 
+  const cancelAccess = async () => {
+    if (cancellingAccess) return;
+    setCancellingAccess(true);
+    setSendError("");
+    try {
+      await onCancelAccess();
+      accessRequestedOnThisDevice.current = false;
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : "No se pudo cancelar la solicitud.");
+    } finally {
+      setCancellingAccess(false);
+    }
+  };
+
   const requestWaiter = async () => {
     if (!canOrder || callingWaiter || waiterCall?.status === "pending") return;
     setCallingWaiter(true);
@@ -522,7 +542,8 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
     setEligibleReviewsError("");
     try {
       const result = await onGetEligibleReviews();
-      setEligibleReviews(result.products);
+      setEligibleReviews(result.products.map((item) => item.rating === null ? { ...item, displayName: item.customerName.slice(0, 80) } : item));
+      setSavedReviews(Object.fromEntries(result.products.filter((item) => item.rating !== null).map((item) => [`${item.productId}:${item.customerName}`, item])));
     } catch (error) {
       setEligibleReviewsError(error instanceof Error ? error.message : "No se pudieron cargar tus productos comprados.");
     } finally {
@@ -535,10 +556,8 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
     setSavingReviewKey(key);
     setEligibleReviewsError("");
     try {
-      await onSubmitProductReview(item.productId, item.customerName, item.rating, item.comment);
-      setEligibleReviews((current) => current.map((review) => (
-        review.productId === item.productId && review.customerName === item.customerName ? item : review
-      )));
+      await onSubmitProductReview(item.productId, item.customerName, item.rating, item.comment, item.displayName);
+      setSavedReviews((current) => ({ ...current, [key]: item }));
     } catch (error) {
       setEligibleReviewsError(error instanceof Error ? error.message : "No se pudo guardar la reseña.");
     } finally {
@@ -565,8 +584,10 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
       {!eligibleReviewsLoading && !eligibleReviewsError && !eligibleReviews.length && <p className="guest-review-empty">No encontramos productos pagados en esta sesión que puedas reseñar.</p>}
       <div className="guest-review-list">{eligibleReviews.map((item) => {
         const key = `${item.productId}:${item.customerName}`;
+        const saved = savedReviews[key];
         return <article className="guest-review-card" key={key}>
           <div><h2>{item.productName}</h2><span>Compra de {item.customerName}</span></div>
+          {saved && <div className="guest-review-saved" role="status"><strong>¡Gracias por tu reseña!</strong><span>{saved.displayName || "Anónimo"} · {saved.rating} de 5 estrellas</span><p>{saved.comment}</p></div>}
           <div className="guest-review-stars" role="group" aria-label={`Calificación para ${item.productName}`}>
             {[1, 2, 3, 4, 5].map((rating) => <button
               type="button"
@@ -586,14 +607,20 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
               ? { ...review, comment: event.target.value }
               : review
           )))} placeholder="Cuéntanos qué te gustó o qué mejorarías" /></label>
+          <label className="guest-review-anonymous"><input type="checkbox" checked={!item.displayName} onChange={(event) => setEligibleReviews((current) => current.map((review) => (
+            review.productId === item.productId && review.customerName === item.customerName
+              ? { ...review, displayName: event.target.checked ? "" : review.customerName.slice(0, 80) }
+              : review
+          )))} /> Publicar de forma anónima</label>
+          <small>{item.displayName ? `Se publicará como ${item.displayName}.` : "Tu nombre no aparecerá en la reseña."}</small>
           <button type="button" className="button button-dark" disabled={!item.rating || !item.comment.trim() || savingReviewKey === key} onClick={() => void submitReview(item)}>
-            {savingReviewKey === key ? "Guardando…" : item.rating ? "Actualizar reseña" : "Publicar reseña"}
+            {savingReviewKey === key ? "Guardando…" : saved ? "Actualizar reseña" : "Publicar reseña"}
           </button>
         </article>;
       })}</div>
     </section> : <section className="guest-access-card" role="status" aria-live="polite">
       <span className="eyebrow">{table.tableName === "Conectando con la mesa…" ? "SOLICITUD DE ACCESO AL MENÚ" : `${table.tableName.toLocaleUpperCase("es")} · ACCESO AL MENÚ`}</span>
-      <h1>{sessionStatus === "rejected" ? "Solicitud rechazada" : sessionStatus === "requesting" ? "Enviando solicitud" : waitingForApproval ? "Esperando al mesero" : sessionStatus === "closed" ? "Sesión cerrada" : "Confirma tu acceso"}</h1>
+      <h1>{sessionStatus === "unavailable" && !locationEnabled ? "Mesa o silla no habilitada" : sessionStatus === "rejected" ? "Solicitud rechazada" : sessionStatus === "requesting" ? "Enviando solicitud" : waitingForApproval ? "Esperando al mesero" : sessionStatus === "closed" ? "¡Gracias por tu visita!" : "Confirma tu acceso"}</h1>
       {sessionStatus === "loading" && <p>Verificando el código QR de esta mesa…</p>}
       {sessionStatus === "not_started" && <>
         <p>Por seguridad del negocio y tuya, el personal debe aprobar esta solicitud antes de que puedas ver el menú o pedir.</p>
@@ -604,7 +631,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
         </form>
       </>}
       {sessionStatus === "requesting" && <p>Enviando tu solicitud de acceso. El menú permanecerá oculto hasta que el mesero o administrador la apruebe.</p>}
-      {waitingForApproval && <p>{accessRequestName ? `${accessRequestName}, tu solicitud fue enviada.` : "Tu solicitud fue enviada."} El menú aparecerá aquí cuando el mesero o administrador la apruebe.</p>}
+      {waitingForApproval && <><p>{accessRequestName ? `${accessRequestName}, tu solicitud fue enviada.` : "Tu solicitud fue enviada."} El menú aparecerá aquí cuando el mesero o administrador la apruebe.</p>{(sendError || orderError) && <p className="form-error" role="alert">{sendError || orderError}</p>}<button type="button" className="button button-light" disabled={cancellingAccess} onClick={() => void cancelAccess()}>{cancellingAccess ? "Cancelando…" : "Cancelar mi solicitud"}</button></>}
       {sessionStatus === "rejected" && <>
         <p>El personal rechazó la solicitud de acceso. Puedes confirmar tu ubicación con el mesero y enviar una nueva solicitud.</p>
         <form onSubmit={(event) => void submitAccessRequest(event)}>
@@ -617,13 +644,19 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
         <p>{accessRequestName ? `Gracias, ${accessRequestName}.` : "Gracias por visitarnos."} La sesión de esta mesa fue cerrada.</p>
         <p>Si realizaste una compra pagada, puedes compartir tu opinión desde una pantalla aparte.</p>
         <button type="button" className="button button-light guest-review-open-button" onClick={() => void openReviewScreen()}>Dejar reseñas de productos</button>
-        {finalReceipt
+        {receipts.length > 0
           ? <>
-            <p>Tu comprobante final está listo para descargar.</p>
-            <button type="button" className="button button-dark" disabled={downloadingReceipt} onClick={() => downloadReceipt(finalReceipt)}>{downloadingReceipt ? "Preparando PDF…" : "Descargar factura / comprobante en PDF"}</button>
+            <p>Descarga tus comprobantes de pago. Son documentos internos, no facturas electrónicas.</p>
+            <div className="guest-receipt-downloads">{receipts.map((receipt) => <button key={receipt.number} type="button" className="button button-dark" disabled={downloadingReceipt} onClick={() => downloadReceipt(receipt)}>{downloadingReceipt ? "Preparando PDF…" : `Descargar comprobante ${receipt.number} en PDF`}</button>)}</div>
             {receiptDownloadError && <p className="form-error" role="alert">{receiptDownloadError}</p>}
           </>
           : <p>Si necesitas el comprobante de pago, solicítalo al personal.</p>}
+        {!locationEnabled ? <p>Esta mesa o silla no está habilitada. Pide al personal que la habilite o escanea el QR de otra ubicación.</p> : !reconnecting ? <button type="button" className="button button-light" onClick={() => setReconnecting(true)}>Solicitar acceso nuevamente</button> : <form onSubmit={(event) => void submitAccessRequest(event)}>
+          <p>El personal debe aprobar tu nueva conexión antes de que puedas ordenar.</p>
+          <label className="guest-identity-name">Tu nombre<input autoComplete="name" maxLength={80} value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Escribe tu nombre" required /></label>
+          {(sendError || orderError) && <p className="form-error" role="alert">{sendError || orderError}</p>}
+          <button type="submit" className="button button-dark" disabled={!alias.trim() || requestingAccess}>{requestingAccess ? "Enviando solicitud…" : "Solicitar aprobación"}</button>
+        </form>}
       </>}
       {sessionStatus === "unavailable" && <p>{orderError || "No se pudo verificar este código QR. Comprueba que sea el código correcto de tu mesa."}</p>}
       {(sessionStatus === "requesting" || sessionStatus === "awaiting_approval") && (sendError || orderError) && <p className="form-error" role="alert">{sendError || orderError}</p>}
@@ -793,7 +826,7 @@ function CustomerMenu({ categories, products, pricing, orders, members, table, s
               {productReviews && (productReviews.reviewCount
                 ? <>
                   <div className="dish-review-summary"><span>{productReviews.averageRating.toFixed(1)} / 5</span><span className="guest-review-stars static">{[1, 2, 3, 4, 5].map((rating) => <Star key={rating} size={14} fill={rating <= Math.round(productReviews.averageRating) ? "currentColor" : "none"} />)}</span><small>{productReviews.reviewCount} {productReviews.reviewCount === 1 ? "reseña" : "reseñas"}</small></div>
-                  {productReviews.reviews.map((review, index) => <article className="dish-review-item" key={`${review.createdAt}-${index}`}><span className="guest-review-stars static">{[1, 2, 3, 4, 5].map((rating) => <Star key={rating} size={12} fill={rating <= review.rating ? "currentColor" : "none"} />)}</span><p>{review.comment}</p></article>)}
+                  {productReviews.reviews.map((review, index) => <article className="dish-review-item" key={`${review.createdAt}-${index}`}><strong>{review.displayName || "Anónimo"}</strong><span className="guest-review-stars static">{[1, 2, 3, 4, 5].map((rating) => <Star key={rating} size={12} fill={rating <= review.rating ? "currentColor" : "none"} />)}</span><p>{review.comment}</p></article>)}
                 </>
                 : <small>Aún no hay reseñas.</small>)}
             </section>

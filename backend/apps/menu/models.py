@@ -107,6 +107,7 @@ class ProductReview(models.Model):
     client_id = models.UUIDField()
     reviewer_key = models.CharField(max_length=64)
     customer_name = models.CharField(max_length=80)
+    display_name = models.CharField(max_length=80, blank=True)
     rating = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(5)])
     comment = models.TextField(max_length=1000)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -200,6 +201,21 @@ class ProductDiscount(models.Model):
         return f"{self.product.name} · {self.value} {self.get_kind_display()}"
 
 
+class Supplier(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    phone = models.CharField(max_length=40, blank=True)
+    email = models.EmailField(blank=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "proveedor"
+        verbose_name_plural = "proveedores"
+
+    def __str__(self):
+        return self.name
+
+
 class Ingredient(models.Model):
     class BaseUnit(models.TextChoices):
         GRAM = "g", "Gramos"
@@ -210,6 +226,7 @@ class Ingredient(models.Model):
     base_unit = models.CharField(max_length=4, choices=BaseUnit.choices)
     low_stock_threshold = models.DecimalField(max_digits=14, decimal_places=3, default=0)
     average_unit_cost = models.DecimalField(max_digits=14, decimal_places=6, default=0)
+    suppliers = models.ManyToManyField(Supplier, blank=True, related_name="ingredients")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -246,6 +263,21 @@ class InventoryMovement(models.Model):
             ),
         ]
         indexes = [models.Index(fields=["ingredient", "created_at"])]
+
+
+class InventoryBatch(models.Model):
+    ingredient = models.ForeignKey(Ingredient, on_delete=models.PROTECT, related_name="batches")
+    purchase = models.OneToOneField(InventoryMovement, on_delete=models.PROTECT, null=True, blank=True, related_name="batch")
+    initial_quantity = models.DecimalField(max_digits=14, decimal_places=3)
+    remaining_quantity = models.DecimalField(max_digits=14, decimal_places=3)
+    expires_on = models.DateField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(initial_quantity__gt=0), name="menu_batch_positive_initial"),
+            models.CheckConstraint(condition=models.Q(remaining_quantity__gte=0) & models.Q(remaining_quantity__lte=models.F("initial_quantity")), name="menu_batch_valid_remaining"),
+        ]
 
 
 class ProductIngredient(models.Model):

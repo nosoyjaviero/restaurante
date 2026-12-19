@@ -29,6 +29,7 @@ export type BusinessProfile = {
   receiptFooter: string;
   themePalette: ThemePalette;
   requireGuestOrderApproval: boolean;
+  requireCardRequestDetails: boolean;
 };
 
 export type CurrencySettings = {

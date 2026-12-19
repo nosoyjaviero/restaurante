@@ -10,10 +10,109 @@ from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from .models import DailyProductStock, DemoSale, Ingredient, InventoryMovement, MenuCategory, MenuProduct
+from .models import DailyProductStock, DemoSale, Ingredient, InventoryBatch, InventoryMovement, MenuCategory, MenuProduct, ProductDiscount, ProductIngredient, Supplier
 
 
 User = get_user_model()
+
+
+class ExpiryPromotionTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("expiry-manager", password="long-test-password")
+        self.user.user_permissions.add(*Permission.objects.filter(
+            content_type__app_label="restaurants", codename__in=["view_inventory", "view_menu", "manage_menu"],
+        ))
+        self.client.force_login(self.user)
+        self.ingredient = Ingredient.objects.create(name="Queso", base_unit="g")
+        self.product = MenuProduct.objects.create(category=MenuCategory.objects.create(name="Menú"), name="Tostada", price=Decimal("1000"))
+        ProductIngredient.objects.create(product=self.product, ingredient=self.ingredient, quantity_per_item=10)
+        self.batch = InventoryBatch.objects.create(
+            ingredient=self.ingredient, initial_quantity=100, remaining_quantity=100,
+            expires_on=timezone.localdate() + timedelta(days=2),
+        )
+        self.url = f"/api/menu/products/{self.product.pk}/expiry-promotion/"
+        self.payload = {
+            "batchId": self.batch.pk, "percentage": 25,
+            "endsOn": (timezone.localdate() + timedelta(days=3)).isoformat(), "endsAt": "23:59",
+        }
+
+    def post_promotion(self, **changes):
+        return self.client.post(self.url, data=json.dumps({**self.payload, **changes}), content_type="application/json")
+
+    def test_create_immediate_promotion_and_show_price_in_both_catalogs(self):
+        response = self.post_promotion()
+        self.assertEqual(response.status_code, 201, response.content)
+        product = response.json()["product"]
+        self.assertEqual(product["price"], 750)
+        self.assertEqual(product["discount"]["value"], 25)
+        self.assertTrue(product["discount"]["currentlyActive"])
+        self.assertEqual(product["discount"]["endsOn"], self.payload["endsOn"])
+        self.assertEqual(product["recipe"][0]["ingredientId"], str(self.ingredient.pk))
+        for url in ("/api/menu/", "/api/menu/?dashboard=1"):
+            item = next(item for item in self.client.get(url).json()["products"] if item["id"] == str(self.product.pk))
+            self.assertEqual(item["price"], 750)
+            self.assertTrue(item["discount"]["currentlyActive"])
+
+    def test_existing_even_paused_promotion_is_never_replaced(self):
+        self.assertEqual(self.post_promotion().status_code, 201)
+        ProductDiscount.objects.filter(product=self.product).update(active=False)
+        response = self.post_promotion(percentage=50)
+        self.assertEqual(response.status_code, 409)
+        discount = ProductDiscount.objects.get(product=self.product)
+        self.assertEqual(discount.value, Decimal("25"))
+        self.assertFalse(discount.active)
+
+    def test_invalid_or_unrelated_batches_cannot_create_promotion(self):
+        for days, quantity in ((-1, 100), (8, 100), (2, 0)):
+            self.batch.expires_on = timezone.localdate() + timedelta(days=days)
+            self.batch.remaining_quantity = quantity
+            self.batch.save()
+            with self.subTest(days=days, quantity=quantity):
+                self.assertEqual(self.post_promotion().status_code, 400)
+        self.batch.remaining_quantity = 100
+        self.batch.expires_on = timezone.localdate() + timedelta(days=7)
+        self.batch.save()
+        ProductIngredient.objects.filter(product=self.product).delete()
+        self.assertEqual(self.post_promotion().status_code, 400)
+        self.assertEqual(self.post_promotion(batchId=99999999).status_code, 404)
+        self.assertFalse(ProductDiscount.objects.exists())
+
+    def test_today_and_seven_days_are_eligible(self):
+        for days in (0, 7):
+            self.batch.expires_on = timezone.localdate() + timedelta(days=days)
+            self.batch.save()
+            with self.subTest(days=days):
+                response = self.post_promotion()
+                self.assertEqual(response.status_code, 201, response.content)
+                ProductDiscount.objects.all().delete()
+
+    def test_invalid_end_and_percentage_do_not_create_promotion(self):
+        for changes in (
+            {"percentage": 0}, {"percentage": 101}, {"percentage": "NaN"},
+            {"endsOn": (timezone.localdate() - timedelta(days=1)).isoformat()},
+            {"endsOn": timezone.localdate().isoformat(), "endsAt": "00:00"},
+            {"endsOn": "incorrecto"}, {"endsAt": "incorrecto"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.post_promotion(**changes).status_code, 400)
+        self.assertFalse(ProductDiscount.objects.exists())
+
+    def test_unavailable_product_cannot_be_promoted(self):
+        self.product.available = False
+        self.product.save()
+        self.assertEqual(self.post_promotion().status_code, 400)
+        self.assertFalse(ProductDiscount.objects.exists())
+
+    def test_requires_menu_management_and_inventory_read_permission(self):
+        for permissions in (["view_inventory"], ["manage_menu"]):
+            self.user.user_permissions.set(Permission.objects.filter(
+                content_type__app_label="restaurants", codename__in=permissions,
+            ))
+            self.client.force_login(User.objects.get(pk=self.user.pk))
+            self.assertEqual(self.post_promotion().status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.post_promotion().status_code, 401)
+        self.assertFalse(ProductDiscount.objects.exists())
 
 
 class InventoryApiTests(TestCase):
@@ -32,6 +131,62 @@ class InventoryApiTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.headers["Content-Type"].startswith("application/json"))
         self.assertEqual(response.json(), {"ingredients": [], "movements": []})
+
+    def test_supplier_crud_and_multiple_ingredient_links(self):
+        self.user.user_permissions.add(*Permission.objects.filter(
+            content_type__app_label="restaurants", codename__in=["view_purchasing", "manage_purchasing"],
+        ))
+        supplier_ids = []
+        for name in ("Central", "Mercado"):
+            response = self.client.post("/api/menu/suppliers/", data=json.dumps({
+                "name": name, "phone": "2222", "email": "ventas@example.com", "notes": "Entrega semanal",
+            }), content_type="application/json")
+            self.assertEqual(response.status_code, 201, response.content)
+            supplier_ids.append(response.json()["supplier"]["id"])
+        ingredient = Ingredient.objects.create(name="Tomate", base_unit=Ingredient.BaseUnit.GRAM)
+        response = self.client.patch(f"/api/menu/inventory/{ingredient.pk}/", data=json.dumps({
+            "supplierIds": supplier_ids,
+        }), content_type="application/json")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertCountEqual(response.json()["ingredient"]["supplierIds"], supplier_ids)
+        self.assertCountEqual(self.client.get("/api/menu/inventory/").json()["ingredients"][0]["supplierIds"], supplier_ids)
+
+        updated = self.client.patch(f"/api/menu/suppliers/{supplier_ids[0]}/", data=json.dumps({
+            "phone": "8888",
+        }), content_type="application/json")
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(Supplier.objects.get(pk=supplier_ids[0]).phone, "8888")
+        response = self.client.patch(f"/api/menu/inventory/{ingredient.pk}/", data=json.dumps({
+            "supplierIds": [supplier_ids[1]],
+        }), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(ingredient.suppliers.values_list("pk", flat=True)), [int(supplier_ids[1])])
+
+    def test_supplier_links_validate_and_respect_permissions(self):
+        ingredient = Ingredient.objects.create(name="Cebolla", base_unit=Ingredient.BaseUnit.GRAM)
+        supplier = Supplier.objects.create(name="Proveedor")
+        ingredient.suppliers.add(supplier)
+        url = f"/api/menu/inventory/{ingredient.pk}/"
+        denied = self.client.patch(url, data=json.dumps({"supplierIds": []}), content_type="application/json")
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.client.get("/api/menu/suppliers/").status_code, 403)
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label="restaurants", codename="view_purchasing"))
+        self.user = User.objects.get(pk=self.user.pk)
+        self.client.force_login(self.user)
+        invalid = self.client.patch(url, data=json.dumps({"name": "No guardar", "supplierIds": ["999999"]}), content_type="application/json")
+        self.assertEqual(invalid.status_code, 400)
+        ingredient.refresh_from_db()
+        self.assertEqual(ingredient.name, "Cebolla")
+        self.assertEqual(list(ingredient.suppliers.values_list("pk", flat=True)), [supplier.pk])
+        self.assertEqual(self.client.post("/api/menu/suppliers/", data=json.dumps({"name": "No permitido"}), content_type="application/json").status_code, 403)
+        self.assertEqual(self.client.get("/api/menu/suppliers/").status_code, 200)
+
+    def test_supplier_rejects_invalid_contact_data_and_duplicate_name(self):
+        self.user.user_permissions.add(Permission.objects.get(content_type__app_label="restaurants", codename="manage_purchasing"))
+        Supplier.objects.create(name="Mercado")
+        for payload, expected in (({"name": "Otro", "email": "incorrecto"}, 400), ({"name": "Mercado"}, 409)):
+            response = self.client.post("/api/menu/suppliers/", data=json.dumps(payload), content_type="application/json")
+            self.assertEqual(response.status_code, expected, response.content)
 
     def test_purchase_updates_stock_average_cost_and_product_recipe_yield(self):
         ingredient_response = self.client.post(
@@ -102,6 +257,36 @@ class InventoryApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertFalse(InventoryMovement.objects.filter(ingredient=ingredient).exists())
+
+    def test_purchase_lots_show_expiry_and_exclude_expired_stock(self):
+        ingredient = Ingredient.objects.create(name="Leche", base_unit="ml", low_stock_threshold=Decimal("150"))
+        today = timezone.localdate()
+        for days in (-1, 3):
+            response = self.client.post(
+                f"/api/menu/inventory/{ingredient.pk}/purchases/",
+                data=json.dumps({"quantity": 100, "unit": "ml", "totalCost": 50, "expiresOn": (today + timedelta(days=days)).isoformat()}),
+                content_type="application/json",
+            )
+            self.assertEqual(response.status_code, 201, response.content)
+        item = self.client.get("/api/menu/inventory/").json()["ingredients"][0]
+        self.assertEqual((item["stock"], item["usableStock"], item["isLowStock"]), (200, 100, True))
+        self.assertEqual(sorted(batch["daysUntilExpiry"] for batch in item["batches"]), [-1, 3])
+        expired = InventoryBatch.objects.get(ingredient=ingredient, expires_on=today - timedelta(days=1))
+        response = self.client.patch(
+            f"/api/menu/inventory/batches/{expired.pk}/",
+            data=json.dumps({"expiresOn": (today + timedelta(days=7)).isoformat()}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        item = self.client.get("/api/menu/inventory/").json()["ingredients"][0]
+        self.assertEqual((item["usableStock"], item["isLowStock"]), (200, False))
+        invalid = self.client.post(
+            f"/api/menu/inventory/{ingredient.pk}/purchases/",
+            data=json.dumps({"quantity": 1, "unit": "ml", "totalCost": 1, "expiresOn": "incorrecta"}),
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(InventoryBatch.objects.filter(ingredient=ingredient).count(), 2)
 
     def test_unavailable_products_are_hidden_from_guest_menu_but_remain_in_dashboard(self):
         category = MenuCategory.objects.create(name="Disponibilidad pública")

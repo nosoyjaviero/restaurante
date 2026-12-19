@@ -19,6 +19,7 @@ type Props = {
 };
 
 function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEditBusiness, onCurrencySettingsChange, onBusinessNameChange, onBusinessLogoChange, onPrintSettingsChange, onThemePaletteChange, onLogout }: Props) {
+  const [settingsSection, setSettingsSection] = useState<"business" | "billing" | "appearance" | "security">("business");
   const [profile, setProfile] = useState<BusinessProfile>({
     name: "",
     cedulaJuridica: "",
@@ -35,6 +36,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     receiptFooter: "",
     themePalette: DEFAULT_THEME_PALETTE,
     requireGuestOrderApproval: true,
+    requireCardRequestDetails: false,
   });
   const [loading, setLoading] = useState(true);
   const [savingBusiness, setSavingBusiness] = useState(false);
@@ -105,6 +107,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
         serviceChargeEnabled: profile.serviceChargeEnabled,
         serviceChargeRate: profile.serviceChargeRate,
         requireGuestOrderApproval: profile.requireGuestOrderApproval,
+        requireCardRequestDetails: profile.requireCardRequestDetails,
         receiptPaperWidth: profile.receiptPaperWidth,
         receiptFooter: profile.receiptFooter,
       });
@@ -231,8 +234,17 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
     <div className="page-content settings-page">
       <div className="page-heading"><div><div className="eyebrow">PERSONALIZA Y PROTEGE TU ESPACIO</div><h1>Datos del negocio</h1><p>Actualiza la información que verá tu equipo y protege el acceso al panel.</p></div><button className="button button-light" onClick={onLogout}><LogOut size={15} /> Cerrar sesión</button></div>
       {error && <div className="settings-error" role="alert">{error}</div>}
-      {loading ? <div className="settings-loading">Cargando configuración…</div> : <div className="settings-grid">
-        <section className="settings-card">
+      {loading ? <div className="settings-loading">Cargando configuración…</div> : <>
+      <nav className="settings-section-nav" aria-label="Secciones de datos del negocio">
+        {([
+          ["business", "Restaurante"],
+          ["billing", "Cobros y comprobantes"],
+          ["appearance", "Apariencia"],
+          ["security", "Seguridad y red"],
+        ] as const).map(([id, label]) => <button key={id} type="button" className={`button ${settingsSection === id ? "button-dark" : "button-light"}`} aria-pressed={settingsSection === id} onClick={() => setSettingsSection(id)}>{label}</button>)}
+      </nav>
+      <div className="settings-grid">
+        <section className="settings-card" hidden={settingsSection !== "business"}>
           <div className="settings-card-heading"><span className="settings-card-icon"><Building2 size={18} /></span><div><h2>Información del restaurante</h2><p>Estos datos se guardan en la base local del restaurante.</p></div></div>
           <form className="settings-form" onSubmit={saveBusiness}>
             <label>Nombre del negocio<input disabled={!canEditBusiness} maxLength={100} value={profile.name} onChange={(event) => setProfile((current) => ({ ...current, name: event.target.value }))} required /></label>
@@ -256,9 +268,9 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
           </form>
         </section>
 
-        <div className="settings-stack">
-          <ThemePaletteSettings value={profile.themePalette} disabled={!canEditBusiness} onSave={persistThemePalette} />
-          <section className="settings-card">
+        <div className="settings-stack" hidden={settingsSection === "business"}>
+          <div hidden={settingsSection !== "appearance"}><ThemePaletteSettings value={profile.themePalette} disabled={!canEditBusiness} onSave={persistThemePalette} /></div>
+          <section className="settings-card" hidden={settingsSection !== "billing"}>
             <div className="settings-card-heading"><span className="settings-card-icon network"><Printer size={18} /></span><div><h2>Impresión y comprobantes</h2><p>Configura el ancho de papel y el mensaje final. El sistema operativo permite seleccionar la impresora al imprimir.</p></div></div>
             <form className="settings-form" onSubmit={saveBusiness}>
               <label>Ancho del papel<select value={profile.receiptPaperWidth} disabled={!canEditBusiness} onChange={(event) => setProfile((current) => ({ ...current, receiptPaperWidth: event.target.value as BusinessProfile["receiptPaperWidth"] }))}><option value="58">Térmico · 58 mm</option><option value="80">Térmico · 80 mm</option><option value="a4">Hoja · A4</option></select></label>
@@ -269,17 +281,18 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
             </form>
           </section>
 
-          <section className="settings-card">
+          <section className="settings-card" hidden={settingsSection !== "security"}>
             <div className="settings-card-heading"><span className="settings-card-icon security"><ShieldCheck size={18} /></span><div><h2>Seguridad de pedidos QR</h2><p>Controla la aprobación del acceso al menú y de los pedidos enviados desde los códigos QR.</p></div></div>
             <form className="settings-form" onSubmit={saveBusiness}>
               <label className="settings-charge-toggle"><input type="checkbox" checked={profile.requireGuestOrderApproval} disabled={!canEditBusiness} onChange={(event) => setProfile((current) => ({ ...current, requireGuestOrderApproval: event.target.checked }))} /><span><strong>Solicitar aprobación del mesero</strong><small>Con la opción activa, el cliente no verá el menú hasta que se apruebe su acceso; además, los pedidos QR quedarán pendientes de revisión en el plano.</small></span></label>
+              <label className="settings-charge-toggle"><input type="checkbox" checked={profile.requireCardRequestDetails} disabled={!canEditBusiness} onChange={(event) => setProfile((current) => ({ ...current, requireCardRequestDetails: event.target.checked }))} /><span><strong>Exigir autorización y marca del datáfono</strong><small>Solo para solicitudes de cobro con tarjeta. Desactívalo para confirmar sin ingresar datos después de cobrar.</small></span></label>
               {businessMessage && <div className="settings-success" role="status">{businessMessage}</div>}
               {canEditBusiness && <button className="button button-dark" type="submit" disabled={savingBusiness}><Save size={15} /> {savingBusiness ? "Guardando..." : "Guardar seguridad"}</button>}
               {!canEditBusiness && <p className="network-tip">Necesitas permiso para modificar esta configuración.</p>}
             </form>
           </section>
 
-          <section className="settings-card">
+          <section className="settings-card" hidden={settingsSection !== "billing"}>
             <div className="settings-card-heading"><span className="settings-card-icon pricing"><DollarSign size={18} /></span><div><h2>Moneda y tipo de cambio</h2><p>Los precios se guardan en colones; el equivalente en dólares es solo informativo.</p></div></div>
             <form className="settings-form" onSubmit={(event) => void saveCurrency(event)}>
               <label className="settings-charge-toggle"><input type="checkbox" checked={currencySettings.showUsdEquivalent} disabled={!canEditBusiness} onChange={(event) => setCurrencySettings((current) => ({ ...current, showUsdEquivalent: event.target.checked }))} /><span><strong>Mostrar equivalencia en dólares</strong><small>Conservar el colón como moneda base en toda la aplicación.</small></span></label>
@@ -292,7 +305,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
             </form>
           </section>
 
-          <section className="settings-card">
+          <section className="settings-card" hidden={settingsSection !== "billing"}>
             <div className="settings-card-heading"><span className="settings-card-icon pricing"><Calculator size={18} /></span><div><h2>Impuestos y servicio</h2><p>Los porcentajes se aplican al subtotal y quedan guardados en cada pedido.</p></div></div>
             <form className="settings-form" onSubmit={saveBusiness}>
               <label className="settings-charge-toggle"><input type="checkbox" checked={profile.taxEnabled} disabled={!canEditBusiness} onChange={(event) => setProfile((current) => ({ ...current, taxEnabled: event.target.checked }))} /><span><strong>Calcular IVA</strong><small>Agregar IVA al cobro de mesas y mostrador.</small></span></label>
@@ -305,7 +318,7 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
             </form>
           </section>
 
-          <section className="settings-card">
+          <section className="settings-card" hidden={settingsSection !== "security"}>
             <div className="settings-card-heading"><span className="settings-card-icon security"><LockKeyhole size={18} /></span><div><h2>Contraseña del dashboard</h2><p>Mínimo 12 caracteres. Nunca se muestra ni se guarda en texto plano.</p></div></div>
             <form className="settings-form" onSubmit={savePassword}>
               <label>Contraseña actual<input type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} required /></label>
@@ -316,16 +329,17 @@ function BusinessSettings({ csrfToken, lanEnabled, lanUrl, httpsEnabled, canEdit
             </form>
           </section>
 
-          <section className="settings-card network-card">
+          <section className="settings-card network-card" hidden={settingsSection !== "security"}>
             <div className="settings-card-heading"><span className="settings-card-icon network"><Wifi size={18} /></span><div><h2>Seguridad de red</h2><p>Estado de esta instancia</p></div></div>
             <div className="security-status"><ShieldCheck size={16} /><div><strong>Dashboard requiere contraseña</strong><span>Acceso con sesión segura, protección CSRF y bloqueo temporal tras varios intentos fallidos.</span></div></div>
             <div className="security-status"><LockKeyhole size={16} /><div><strong>{lanEnabled ? `Red local habilitada con ${httpsEnabled ? "HTTPS" : "HTTP"}` : "Solo esta computadora"}</strong><span>{lanEnabled && httpsEnabled ? "El servidor cifra el tráfico en la red privada." : lanEnabled ? "El menú QR y la app de mesera usan HTTP sin cifrado. La app móvil solo expone pedidos; caja y administración siguen restringidas." : "Al iniciar Mesa en una red Wi‑Fi privada, se habilitarán el menú QR y la app de mesera."}</span></div></div>
+            {lanEnabled && httpsEnabled && <div className="security-status"><LockKeyhole size={16} /><div><strong>Confiar en el certificado local</strong><span>Al iniciar Mesa puedes autorizar la instalación de su CA en esta computadora. Los teléfonos requieren instalarla por separado: busca el archivo público ca-certificate.cer en %LOCALAPPDATA%\Mesa\tls (Windows), ~/Library/Application Support/Mesa/tls (macOS) o ~/.local/share/Mesa/tls (Linux) y transfiérelo de forma segura a tus dispositivos. En iPhone también activa la confianza total en Ajustes de confianza de los certificados. Reinicia el navegador y usa el QR actual.</span><span>Una CA confiable puede validar otros sitios: úsala solo en equipos propios y protege sus claves. Nunca compartas ca-private-key.pem ni private-key.pem. Si el aviso continúa, consulta las instrucciones de instalación; no lo ignores.</span></div></div>}
             {lanEnabled && lanUrl && <div className="security-status"><Wifi size={16} /><div><strong>App móvil de mesera</strong><span>En la misma Wi‑Fi, abre <a href={`${lanUrl}/waiter`} target="_blank" rel="noreferrer">{lanUrl}/waiter</a>. Asigna a la cuenta permisos de ver y administrar pedidos.</span></div></div>}
             <div className="security-status"><Wifi size={16} /><div><strong>Acceso para cocina</strong><span>El cocinero inicia sesión con su usuario y contraseña en <a href={`${lanEnabled && lanUrl ? lanUrl : ""}/kitchen`} target="_blank" rel="noreferrer">{lanEnabled && lanUrl ? lanUrl : window.location.origin}/kitchen</a>. Asígnale los permisos «Ver la comanda de cocina» y «Actualizar el estado de productos de cocina».</span></div></div>
             <p className="network-tip">Usa únicamente una Wi‑Fi privada con contraseña; HTTP no protege la contraseña ni la sesión frente a otros usuarios de esa red. No expongas Mesa a Internet.</p>
           </section>
         </div>
-      </div>}
+      </div></>}
     </div>
   );
 }

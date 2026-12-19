@@ -119,9 +119,10 @@ function KitchenDashboard({ orders, onChangeStatus, canUpdate, onScanCode, showP
         {groupedOrders.map(([key, tableOrders]) => {
           const items = tableOrders.flatMap((order) => order.items);
           const allReady = items.length > 0 && items.every((item) => item.status === "ready");
+          const inProgress = items.some((item) => item.status === "pending" || item.status === "cooking");
           const readyItems = items.filter((item) => item.status === "ready").reduce((sum, item) => sum + item.quantity, 0);
           const tableName = tableOrders[0].tableName;
-          return <article className={`kitchen-table-card ${printingKey === key ? "kitchen-print-target" : ""}`} key={key} style={{ "--print-width": printWidth } as CSSProperties}>
+          return <article className={`kitchen-table-card ${inProgress ? "kitchen-card-active" : allReady ? "kitchen-card-ready" : ""} ${printingKey === key ? "kitchen-print-target" : ""}`} key={key} style={{ "--print-width": printWidth } as CSSProperties}>
             <div className="kitchen-ticket-branding">{logoUrl && <img src={logoUrl} alt="" />}<strong>{businessName}</strong><span>COMANDA DE COCINA</span><small>{tableOrders[0].floorName} · {tableName}</small></div>
             <header className="kitchen-table-heading"><div className="kitchen-table-icon"><ChefHat size={18} /></div><div><h3>{tableName}</h3><span>{tableOrders.length} {tableOrders.length === 1 ? "comensal" : "comensales"} · {items.reduce((sum, item) => sum + item.quantity, 0)} productos</span></div><span className={`table-progress ${allReady ? "all-ready" : ""}`}><i />{allReady ? "Completa" : "En curso"}</span></header>
             <button type="button" className="button button-light button-small kitchen-print-button" onClick={() => printTable(key)}><Printer size={13} /> Imprimir comanda</button>
@@ -144,7 +145,7 @@ function KitchenDashboard({ orders, onChangeStatus, canUpdate, onScanCode, showP
             <footer className="kitchen-table-footer"><span><span className="footer-dot" /> {readyItems} de {items.reduce((sum, item) => sum + item.quantity, 0)} productos listos</span>{showPrices && <strong>{formatMoney(items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0))}</strong>}</footer>
           </article>;
         })}
-      </section> : <section className="payment-empty"><ChefHat size={28} /><h2>No hay productos asignados a cocina</h2><p>En Menú digital, asigna «Cocina» en Preparación para que los pedidos de esos productos aparezcan aquí. Los productos de entrega directa siguen en el panel del mesero.</p></section>}
+      </section> : <section className="payment-empty"><ChefHat size={28} /><h2>No hay productos asignados a cocina</h2><p>En Menú, asigna «Cocina» en Preparación para que los pedidos de esos productos aparezcan aquí. Los productos de entrega directa siguen en el panel del mesero.</p></section>}
       <p className="demo-notice">Los cambios de cocina se guardan en la base del restaurante y se reflejan automáticamente en el menú del cliente.</p>
       </> : <section className="kitchen-qr-test">
         <header><div><h2>QR de comanda para pruebas</h2><p>Escanea el código correspondiente al estado actual. La comanda se actualiza al cambiar de estado.</p></div></header>

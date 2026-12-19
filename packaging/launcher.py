@@ -205,6 +205,36 @@ def open_path_in_os(target: Path) -> None:
         logger.warning("No se pudo abrir %s: %s", target, error)
 
 
+def verify_running_certificate(data_dir: Path, port: int) -> None:
+    try:
+        ca = (data_dir / "tls" / "ca-certificate.cer").read_bytes()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(ca))
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            with context.wrap_socket(connection, server_hostname="127.0.0.1") as secure:
+                secure.sendall(b"HEAD / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                if not secure.recv(1):
+                    raise OSError("El servidor cerró la conexión sin responder.")
+    except (OSError, ValueError) as error:
+        raise RuntimeError("El certificado del servidor no coincide con la CA local de Mesa; no se instalará. Reinicia Mesa y revisa el registro.") from error
+
+
+def setup_browser_trust(data_dir: Path, port: int) -> None:
+    from certificate_trust import setup_desktop_trust
+
+    try:
+        verify_running_certificate(data_dir, port)
+        if not setup_desktop_trust(data_dir):
+            show_error_dialog(
+                "Mesa — Certificado no instalado",
+                "La CA de Mesa no se instaló. El navegador seguirá mostrando una advertencia; "
+                "no la ignores. Puedes instalarla más tarde siguiendo la guía de seguridad de red.",
+            )
+    except RuntimeError as error:
+        logger.warning("No se pudo configurar la confianza HTTPS: %s", error)
+        show_error_dialog("Mesa — No se pudo confiar en el certificado", str(error))
+
+
 def probe_running_mesa(port: int) -> tuple[str, str | None] | None:
     unverified_ssl = ssl._create_unverified_context()
     for scheme in ("https", "http"):
@@ -363,6 +393,7 @@ def preferred_lan_address() -> str | None:
 def ensure_lan_certificate(data_dir: Path, bind_host: str) -> tuple[Path, Path]:
     try:
         from cryptography import x509
+        from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
@@ -461,8 +492,9 @@ def ensure_lan_certificate(data_dir: Path, bind_host: str) -> tuple[Path, Path]:
                         x509.DNSName("localhost"),
                     ])
                 ):
+                    certificate.verify_directly_issued_by(ca_certificate)
                     return certificate_path, private_key_path
-            except (TypeError, ValueError, x509.ExtensionNotFound):
+            except (InvalidSignature, TypeError, ValueError, x509.ExtensionNotFound):
                 pass
 
         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -731,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
             if existing_url:
                 _log_and_print(f"Mesa ya está en ejecución en {existing_url}")
                 if not args.no_browser:
+                    if existing_url.startswith("https://"):
+                        setup_browser_trust(data_dir, saved_port)
                     webbrowser.open(existing_url, new=2)
                 return 0
 
@@ -760,6 +794,8 @@ def main(argv: list[str] | None = None) -> int:
                 if existing_url:
                     _log_and_print(f"Mesa ya está en ejecución en {existing_url}")
                     if not args.no_browser:
+                        if existing_url.startswith("https://"):
+                            setup_browser_trust(data_dir, saved_port)
                         webbrowser.open(existing_url, new=2)
                     return 0
             raise
@@ -829,6 +865,8 @@ def main(argv: list[str] | None = None) -> int:
             _log_and_print(f"App de mesera: {lan_base_url}/waiter")
 
         if not args.no_browser:
+            if lan_enabled:
+                setup_browser_trust(data_dir, port)
             webbrowser.open(dashboard_url, new=2)
 
         def handle_signal(_signum, _frame) -> None:

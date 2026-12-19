@@ -39,7 +39,7 @@ Los instaladores listos para usar se generan automáticamente en **GitHub Releas
   - `mesa_<version>_<arch>.deb` — Para Debian, Ubuntu y Linux Mint (`sudo apt install ./mesa_*.deb`).
   - `Mesa-linux-<arch>-<version>.tar.gz` — Paquete universal para cualquier distribución; descomprime y ejecuta `./install.sh` (sin root instala en `~/.local`, con `sudo` instala en `/opt/mesa`).
 
-Al abrir Mesa, funciona en segundo plano desde el ícono en la bandeja del sistema (sin ventana de consola negra) y abre automáticamente el panel en el navegador predeterminado. La cuenta propietaria también puede apagar el autoejecutable con el botón **Apagar Mesa** del panel; la acción pide confirmación y cierra el panel y el acceso Wi‑Fi. Desde el ícono de la bandeja puedes abrir el panel, el menú QR, la app de mesera, copiar el enlace Wi‑Fi, abrir la carpeta de datos o salir de Mesa. Si vuelves a abrir Mesa cuando ya está activa, abrirá la pestaña del navegador sin duplicar procesos.
+Al abrir Mesa, funciona en segundo plano desde el ícono en la bandeja del sistema (sin ventana de consola negra) y abre automáticamente el panel en el navegador predeterminado. La cuenta propietaria también puede apagar el autoejecutable con el botón **Apagar Mesa** del panel; la acción pide confirmación y detiene el servidor y el acceso Wi‑Fi. Mesa intenta cerrar la pestaña; si el navegador no lo permite, muestra una pantalla para cerrarla manualmente. Desde el ícono de la bandeja puedes abrir el panel, el menú QR, la app de mesera, copiar el enlace Wi‑Fi, abrir la carpeta de datos o salir de Mesa. Si vuelves a abrir Mesa cuando ya está activa, abrirá la pestaña del navegador sin duplicar procesos.
 
 Los datos del restaurante (base SQLite, imágenes del menú, comprobantes, puerto guardado, registros de diagnóstico y clave local) se conservan fuera de la carpeta del programa, por lo que actualizar o desinstalar no borra tu información:
 
@@ -52,9 +52,22 @@ Windows puede mostrar una advertencia de SmartScreen o macOS de Gatekeeper porqu
 Al iniciar, Mesa detecta una IP privada activa y habilita los QR automáticamente en esa interfaz
 y en `127.0.0.1`; no se enlaza a todas las interfaces. Mesa genera y conserva un certificado HTTPS
 local para que los teléfonos puedan usar la cámara al escanear QR. Los teléfonos deben estar
-conectados a la misma Wi‑Fi. La primera vez, el sistema muestra el aviso de certificado no confiable
-hasta instalar y confiar en la autoridad certificadora local de Mesa en cada dispositivo. Después
-de actualizar Mesa, reiníciala para que genere la CA y el nuevo certificado:
+conectados a la misma Wi‑Fi. Al abrir el panel, Mesa comprueba la confianza del certificado y solicita
+permiso para instalar su CA pública en el usuario actual de Windows o macOS, o en los almacenes
+de Chrome y los perfiles existentes de Firefox del usuario en Linux. Una CA confiable puede validar
+certificados para otros sitios: acepta solo en equipos propios y protege las claves privadas.
+Si se rechaza o falla la instalación, el navegador seguirá mostrando la advertencia. Cierra y
+vuelve a abrir el navegador después de instalarla.
+
+En Linux se necesitan `certutil` de NSS y `zenity` o `kdialog`. El paquete `.deb` declara estas
+dependencias; en instalaciones portables usa `sudo apt install libnss3-tools zenity` en Ubuntu o
+`sudo dnf install nss-tools zenity` en Fedora. Para Firefox, abre el navegador una vez antes de
+iniciar Mesa, para crear su perfil. La configuración automática cubre Chrome/Chromium con su
+almacén NSS habitual y los perfiles de Firefox del usuario dentro de su carpeta personal; otros
+navegadores, perfiles externos o instalaciones aisladas pueden requerir importación manual.
+Si creas otro perfil, vuelve a iniciar Mesa para autorizar su configuración.
+
+Cada teléfono necesita confiar en la CA por separado. Para instalarla manualmente:
 
 - Windows: `%LOCALAPPDATA%\Mesa\tls\ca-certificate.cer`. Ábrelo, selecciona **Instalar certificado**,
   elige **Usuario actual** y almacénalo en **Entidades de certificación raíz de confianza**.
@@ -65,7 +78,10 @@ de actualizar Mesa, reiníciala para que genere la CA y el nuevo certificado:
 
 La ruta del archivo es `~/Library/Application Support/Mesa/tls/ca-certificate.cer` en macOS y
 `~/.local/share/Mesa/tls/ca-certificate.cer` en Linux. Reinicia el navegador después de confiar en
-la CA. Transfiere únicamente `ca-certificate.cer`: **nunca compartas `ca-private-key.pem` ni
+la CA. Si el aviso continúa, comprueba la fecha y hora del dispositivo, usa el QR actual y verifica
+que instalaste la CA de esta instalación de Mesa; algunos navegadores o dispositivos pueden no
+aceptar autoridades locales. No ignores el aviso ni instales una CA de origen desconocido.
+Transfiere únicamente `ca-certificate.cer`: **nunca compartas `ca-private-key.pem` ni
 `private-key.pem`**. La CA local permite validar HTTPS en la red privada; confíala solo en tus
 dispositivos y no la instales en equipos públicos. El panel de administración solo
 se permite desde la computadora anfitriona; por la Wi‑Fi se expone el menú QR y la app de mesera
@@ -81,6 +97,61 @@ Para instalar la PWA en otros dispositivos, publica Mesa detrás de HTTPS con un
 certificado público confiable. No expongas directamente el panel a Internet.
 
 El catálogo, los pedidos y los cobros se comparten entre los equipos conectados a la instancia.
+
+### Caja y pedidos de mostrador
+
+En **POS**, abre la caja compartida indicando el fondo inicial antes de registrar cobros de
+mostrador o mesas. Selecciona **Cerrar caja** para ver el resumen de efectivo, tarjeta, SINPE y
+otros métodos, o registrar retiros con su motivo. Los gastos no se descuentan automáticamente.
+Para cerrar, revisa el resumen e indica el efectivo contado en la
+ventana de arqueo. Cobra o anula las cuentas pendientes antes de confirmar; se guarda la
+diferencia frente al fondo inicial más los cobros en efectivo menos los retiros. Los cierres
+recientes quedan disponibles en POS. Los pagos anteriores a esta función no se atribuyen
+retroactivamente a una caja. Delivery se controla aparte.
+
+El arqueo también muestra los gastos no anulados de la fecha local de cierre y el costo de
+insumos descontados por productos cobrados durante la caja. Los productos sin receta no tienen
+costo registrado. Los importes se guardan al cerrar; los cierres anteriores sin estos datos se
+muestran como no disponibles. Ver gastos requiere permiso de gastos y ver costos requiere permiso
+de inventario. Los gastos del día no reducen el efectivo esperado salvo que se registren como retiros.
+
+En el mostrador puedes **Enviar sin cobrar**; el pedido pasa a cocina y aparece en pendientes.
+Cuando cada producto esté listo, confirma su entrega y cobra el pedido desde esa lista. Una vez
+pagado, desaparece de pendientes y permanece en el historial y los comprobantes.
+Al cobrar en efectivo, indica lo recibido o selecciona **Pago exacto**; Mesa calcula el vuelto
+y guarda ambos importes en el pago y en el comprobante.
+La calculadora del cobro y del arqueo permite sumar, restar, multiplicar o dividir
+y usar el resultado como efectivo recibido o contado sin quitar los montos rápidos.
+
+En **Salón**, el plano señala la ubicación exacta con `QR` durante 30 segundos al abrir el menú
+desde su código, con `!` mientras haya una llamada pendiente y con `C` durante 20 segundos
+cuando cambia el estado de preparación de un producto. Los cambios recientes también aparecen
+al abrir el plano durante ese intervalo.
+La lectura del QR no abre una sesión ni concede acceso. Los indicadores también muestran su
+significado mediante etiquetas accesibles y permanecen visibles con movimiento reducido.
+
+La campana del panel muestra pedidos, productos listos, llamadas al mesero, solicitudes de cobro
+y solicitudes de acceso según los permisos de la cuenta. Usa **Activar sonido y avisos** para
+habilitar sonidos y voz en la pestaña y solicitar permiso al navegador; cada tipo tiene un sonido
+distinto. La voz anuncia avisos nuevos y requiere una voz local en español instalada en el
+dispositivo; no utiliza voces remotas. El instalador Windows y el instalador de entorno intentan
+instalar Texto a voz en español desde Windows Update cuando falta una voz SAPI. Requiere Internet,
+permisos de administrador y, en ocasiones, reiniciar Windows. La instalación puede omitirse si ya
+hay una voz española o fallar por políticas del equipo: el instalador muestra un aviso y se puede
+instalar manualmente desde **Configuración > Hora e idioma > Idioma y región > Español > Opciones
+de idioma > Texto a voz**. El ejecutable portable no instala componentes del sistema.
+
+En Linux, el paquete `.deb` declara Speech Dispatcher y eSpeak NG como dependencias. Los
+instaladores de entorno y `.tar.gz` intentan instalarlos mediante apt, dnf o pacman y solicitan
+permisos de administrador si faltan; si no pueden, muestran un aviso para instalarlos manualmente.
+Algunas compilaciones de Chromium necesitan iniciarse con `--enable-speech-dispatcher`.
+En macOS la descarga la administra Apple: si falta una voz en español, instálala en **Ajustes del
+Sistema > Accesibilidad > Contenido hablado > Voz del sistema**. El instalador no puede descargarla
+automáticamente. Cada equipo que reproduce avisos necesita su propia voz; instalarla en el
+servidor no la instala en los demás dispositivos. Si el navegador no detecta una voz, ciérralo
+por completo y vuelve a abrirlo. Los avisos del navegador aparecen cuando la pestaña está
+en segundo plano y requieren HTTPS o localhost. Mesa debe permanecer abierta; al recargar, vuelve
+a activar el sonido y la voz.
 
 ### Compilar instaladores desde el código fuente
 
@@ -159,18 +230,37 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
 - Desde el menú móvil o el punto de venta de la computadora se puede ordenar por piso, mesa,
   comensal y silla. El carrito móvil muestra sus productos aunque la sesión todavía no esté abierta;
   para enviar el pedido se necesita escanear el QR válido de la mesa. Todos los pedidos se registran
-  en el panel administrativo para confirmar su entrega. El cobro de mostrador permite buscar
-  productos y registrar efectivo, SINPE Móvil o tarjeta junto con el pedido en una operación
-  atómica. Los agotados se muestran como no disponibles y el servidor rechaza pedidos que intenten
-  agregarlos.
+  en el panel administrativo para confirmar su entrega. La pestaña POS ofrece el cobro de mostrador
+  con búsqueda, filtros por categoría y una orden editable; también sigue disponible en Cobros.
+  Permite registrar efectivo, SINPE Móvil o tarjeta junto con el pedido en una operación
+  atómica. La calculadora de efectivo está integrada en el cobro. En mostrador, SINPE y tarjeta solo
+  registran el método: el personal debe confirmar el pago en SINPE o el datáfono antes de cobrar;
+  no se guarda una referencia. Los pagos de mesa conservan sus validaciones. Los agotados se
+  muestran como no disponibles y el servidor rechaza pedidos que intenten agregarlos.
+- Proveedores permite registrar y editar nombre, teléfono, correo y notas. En Insumos se pueden
+  vincular varios proveedores a cada insumo; se requieren permisos para administrar inventario y
+  consultar proveedores. Los movimientos de compra conservan su nota libre.
+- Cada compra de insumos admite una fecha de vencimiento opcional, editable por lote. El saldo
+  anterior se conserva como lote sin fecha hasta que se indique. Inicio y la campana muestran
+  insumos bajos y lotes por vencer a 7 días, 3 días y el día del vencimiento, además de vencidos.
+  Al completar el pago se descuentan primero los lotes con vencimiento más próximo; los lotes
+  vencidos no se utilizan desde el día siguiente a su fecha. Si no queda suficiente inventario
+  utilizable se bloquea el pedido o el cobro, incluso si el insumo venció después de la preparación.
+- Desde **Inicio > Inventario · vista rápida > Ver y promocionar** se consultan los lotes con saldo
+  que vencen hoy o en siete días y los productos que los usan en sus recetas. Con permiso para
+  consultar inventario y menú (o pedidos) se ven los vínculos; además se requiere administrar
+  menú para crear una promoción porcentual. Empieza de inmediato y termina en la fecha y hora
+  elegidas del restaurante; no se detiene automáticamente cuando el lote vence o se agota.
+  Las promociones existentes, incluso pausadas o programadas, se conservan sin reemplazar.
 - IVA y servicio se pueden configurar por separado en Datos del negocio. Se calculan sobre el
   subtotal, se muestran antes de confirmar, aplican a mesas y mostrador, y las tasas vigentes se
   guardan en cada pedido nuevo; los pedidos anteriores conservan sus totales. Una sesión se cierra
-  automáticamente cuando todos sus pedidos quedan pagados y solo después de confirmar el pago.
+  automáticamente cuando todos sus pedidos están pagados y entregados; otras sesiones de la mesa
+  pueden seguir abiertas.
 - La app responsive de mesera está en `/waiter`; usa cuentas individuales con permisos de pedidos.
   En el ejecutable, la app y las APIs indispensables para pedidos se sirven por HTTPS en la Wi‑Fi
-  privada. Acepta la advertencia del certificado local la primera vez en cada teléfono; no debe
-  usarse en redes públicas o compartidas.
+  privada. Instala y confía en la CA local en cada teléfono como se explica arriba; no debe usarse
+  en redes públicas o compartidas.
 - El panel de pedidos permite buscar por mesa, comensal, producto o folio, y confirmar la entrega
   de artículos asignados al equipo de servicio. El mesero también puede marcar como listo un
   producto de cocina sin escanear el QR; queda guardado quién lo indicó y cuándo. Los pedidos y
@@ -184,9 +274,15 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
   lista del canvas hasta que el personal la marque atendida. El plano permite mover, quitar y volver
   a agregar la entrada por piso; el botón de ampliar lleva a pantalla grande únicamente
   `floor-canvas-wrap`.
-- Cocina incluye una pestaña de QR de prueba con códigos firmados de los productos aprobados:
+- Cocina destaca con un borde animado las mesas con productos pendientes o en preparación; las
+  mesas completas tienen un borde verde. Incluye una pestaña de QR de prueba con códigos firmados de los productos aprobados:
   muestra los códigos de iniciar y listo y cuál corresponde al estado actual. El escaneo sigue
   validando el estado y la aprobación del pedido.
+- Al cerrarse la cuenta pagada y entregada, el cliente puede descargar sus comprobantes disponibles
+  con el mismo diseño disponible en Comprobantes (documentos internos, no facturas electrónicas),
+  reseñar sus productos pagados con su nombre o de forma anónima y solicitar otra conexión, que
+  requiere aprobación del personal. El comprobante muestra las tasas de IVA y servicio guardadas
+  en cada pedido. Las reseñas publicadas muestran el comentario y una confirmación.
 - El panel de cobro muestra cuentas por mesa y permite registrar pagos totales o parciales para
   un comensal o para toda la mesa. Efectivo guarda recibido y cambio; SINPE guarda referencia y
   teléfono del pagador; tarjeta guarda referencia del datáfono, marca y opcionalmente los últimos
@@ -195,16 +291,22 @@ La paleta de negocio ofrece diez colores semánticos por modo, con vista previa 
   persona puede pedir que le cobren su consumo o solicitar
   el pago de todo el saldo de la mesa por efectivo, datáfono o SINPE. La solicitud queda pendiente
   hasta que caja confirme el efectivo, procese la tarjeta en el datáfono o verifique manualmente
-  el SINPE. Las capturas SINPE (PNG/JPEG/WEBP, máximo 5 MB) se normalizan y guardan en una carpeta
+  el SINPE. En **Datos del negocio** se puede exigir que el personal registre la autorización y
+  marca del datáfono para las solicitudes QR; por defecto no se exigen y el cliente no las ingresa.
+  Las capturas SINPE (PNG/JPEG/WEBP, máximo 5 MB) se normalizan y guardan en una carpeta
   privada local, separada de las imágenes públicas del menú; solo personal con permiso de caja
   puede consultarlas. El comprobante por sí solo no confirma el pago.
 - Cada mesa y silla del bar puede tener un QR de acceso no predecible. En la primera visita se
   inicia una sesión de mesa; solo personal autorizado puede cerrarla o abrir una nueva. Al cerrar,
   los pedidos dejan de aparecer en las vistas activas del panel y del cliente, y los teléfonos
-  conectados no pueden enviar otros hasta la reapertura. Los pedidos y comprobantes se conservan
+  conectados no pueden enviar otros hasta la reapertura. El cierre manual bloquea las nuevas
+  solicitudes en la mesa o silla seleccionada hasta que el personal la habilite en Salón o en la
+  app de mesera. El cierre automático por pago no bloquea la ubicación. Los pedidos y comprobantes se conservan
   para consulta histórica; no se borran al cerrar una sesión. El mismo navegador no puede abrir
   otra mesa mientras su sesión siga activa; si se cierra, el cliente ve el mensaje final y puede
   descargar el comprobante final cuando el pago quedó confirmado.
+  Mientras espera aprobación, cada cliente puede cancelar su propia solicitud sin cancelar las
+  solicitudes pendientes de otros dispositivos; después puede solicitar acceso nuevamente.
   Las sillas del bar permiten desactivar su QR individualmente. El menú público de la mesa no ofrece
   un botón de regreso al panel y bloquea el retroceso del navegador hacia la administración.
 - La navegación lateral agrupa el trabajo diario, caja y finanzas, catálogo, reportes y configuración;

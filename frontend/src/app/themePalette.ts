@@ -55,7 +55,7 @@ export const THEME_COLOR_FIELDS: { key: keyof ThemeColors; label: string }[] = [
   { key: "danger", label: "Error" },
 ];
 
-export const THEME_PALETTE_PRESETS: { name: string; palette: ThemePalette }[] = [
+export const THEME_PALETTE_PRESETS: { name: string; palette: ThemePalette; darkOnly?: boolean }[] = [
   {
     name: "Olivo",
     palette: DEFAULT_THEME_PALETTE,
@@ -118,6 +118,42 @@ export const THEME_PALETTE_PRESETS: { name: string; palette: ThemePalette }[] = 
       },
     },
   },
+  {
+    name: "Azul noche",
+    darkOnly: true,
+    palette: {
+      light: DEFAULT_THEME_PALETTE.light,
+      dark: {
+        accent: "#ACC2EF", background: "#0F1C2E", surface: "#1F2B3E", elevatedSurface: "#374357",
+        text: "#FFFFFF", mutedText: "#E0E0E0", border: "#4D648D",
+        success: "#7DCEAB", warning: "#F1C879", danger: "#FF9292",
+      },
+    },
+  },
+  {
+    name: "Océano",
+    darkOnly: true,
+    palette: {
+      light: DEFAULT_THEME_PALETTE.light,
+      dark: {
+        accent: "#AFFFFF", background: "#0D1F2D", surface: "#1D2E3D", elevatedSurface: "#354656",
+        text: "#FFFFFF", mutedText: "#E0E0E0", border: "#4A9D9C",
+        success: "#80D4AB", warning: "#FFD28C", danger: "#FF6B6B",
+      },
+    },
+  },
+  {
+    name: "Violeta",
+    darkOnly: true,
+    palette: {
+      light: DEFAULT_THEME_PALETTE.light,
+      dark: {
+        accent: "#CB80FF", background: "#241B35", surface: "#342A45", elevatedSurface: "#4D425F",
+        text: "#FFFFFF", mutedText: "#E0E0E0", border: "#A364FF",
+        success: "#8AD5AD", warning: "#FFD287", danger: "#FF9696",
+      },
+    },
+  },
 ];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -158,14 +194,18 @@ export function normalizeThemePalette(value: unknown): ThemePalette {
 }
 
 export function accentTextColor(hexColor: string): string {
-  const red = parseInt(hexColor.slice(1, 3), 16) / 255;
-  const green = parseInt(hexColor.slice(3, 5), 16) / 255;
-  const blue = parseInt(hexColor.slice(5, 7), 16) / 255;
-  const linear = [red, green, blue].map((channel) =>
-    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
-  );
-  const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-  return luminance > 0.42 ? "#1D241C" : "#FFFFFF";
+  const luminance = (color: string) => {
+    const linear = [1, 3, 5].map((offset) => {
+      const channel = parseInt(color.slice(offset, offset + 2), 16) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  };
+  const accent = luminance(hexColor);
+  const dark = luminance("#1D241C");
+  const darkContrast = (Math.max(accent, dark) + 0.05) / (Math.min(accent, dark) + 0.05);
+  const lightContrast = 1.05 / (accent + 0.05);
+  return darkContrast > lightContrast ? "#1D241C" : "#FFFFFF";
 }
 
 export function applyThemePalette(palette: ThemePalette, mode: ThemeMode): void {

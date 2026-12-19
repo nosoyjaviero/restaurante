@@ -3,6 +3,7 @@ import { Banknote, CreditCard, ReceiptText, ShoppingBag } from "lucide-react";
 import { dashboardRequest } from "../app/api";
 import { useCurrency } from "../app/currency";
 import CounterCheckout from "./CounterCheckout";
+import CashTender from "./CashTender";
 import type { FeeSettings, GuestOrder, MenuCategory, MenuProduct, OrderTarget } from "./models";
 import PaymentRequestInbox from "./PaymentRequestInbox";
 
@@ -43,6 +44,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
   const [cardBrand, setCardBrand] = useState("visa");
   const [lastFour, setLastFour] = useState("");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const initialTargetApplied = useRef(false);
@@ -89,8 +91,8 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
     setAmount(dueForSelection > 0 ? dueForSelection.toFixed(2) : "");
   }, [dueForSelection, customer]);
   useEffect(() => {
-    setCashReceived(dueForSelection > 0 ? dueForSelection.toFixed(2) : "");
-  }, [dueForSelection]);
+    setCashReceived("");
+  }, [dueForSelection, customer, selectedKey]);
 
   useEffect(() => {
     if (!selectedTable) {
@@ -107,6 +109,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
     event.preventDefault();
     if (!selectedTable || saving) return;
     setSaving(true);
+    setNotice("");
     try {
       const details = method === "cash"
         ? { amountReceived: Number(cashReceived) }
@@ -115,7 +118,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
           : method === "card"
             ? { reference: cardReference, brand: cardBrand, lastFour }
             : {};
-      await dashboardRequest("/api/orders/payments/", "POST", csrfToken, {
+      const result = await dashboardRequest<{ payment: PaymentRecord }>("/api/orders/payments/", "POST", csrfToken, {
         floorId: selectedTable.floorId,
         tableId: selectedTable.tableId,
         customer,
@@ -123,6 +126,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
         amount: Number(amount),
         details,
       });
+      setNotice(method === "cash" ? `Pago registrado. Recibido ${formatMoney(Number(result.payment.details.amountReceived))}; entrega ${formatMoney(Number(result.payment.details.change))} de vuelto.` : "Pago registrado correctamente.");
       await loadTables();
       void onInventoryChanged().catch((requestError: unknown) => console.error("No se pudo actualizar el inventario después del pago.", requestError));
       setError("");
@@ -152,7 +156,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
       <button role="tab" aria-selected={activeView === "counter"} className={activeView === "counter" ? "selected" : ""} onClick={() => setActiveView("counter")}><ShoppingBag size={15} /> Mostrador · pagar al ordenar</button>
       <button role="tab" aria-selected={activeView === "tables"} className={activeView === "tables" ? "selected" : ""} onClick={() => setActiveView("tables")}><ReceiptText size={15} /> Cuentas de mesas</button>
     </div>
-    {activeView === "counter" ? <CounterCheckout csrfToken={csrfToken} canCheckout={canManage && canManageOrders} categories={categories} products={products} pricing={pricing} onInventoryChanged={onInventoryChanged} /> : <>
+    {activeView === "counter" ? <CounterCheckout csrfToken={csrfToken} canCheckout={canManage && canManageOrders} canManageCash={canManage} categories={categories} products={products} pricing={pricing} onInventoryChanged={onInventoryChanged} /> : <>
     <PaymentRequestInbox csrfToken={csrfToken} canReview={canManage} onReviewed={paymentRequestReviewed} />
     <section className="payment-summary-strip">
       <div><span className="summary-icon lavender"><ReceiptText size={17} /></span><div><strong>{tables.length}</strong><span>Mesas con cuenta</span></div></div>
@@ -160,6 +164,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
       <div><span className="summary-icon amber"><CreditCard size={17} /></span><div><strong>{formatMoney(tables.reduce((sum, table) => sum + table.balanceDue, 0))}</strong><span>Pendiente</span></div></div>
     </section>
     {error && <p className="form-error" role="alert">{error}</p>}
+    {notice && <p className="counter-success" role="status">{notice}</p>}
     {loading ? <p className="settings-loading">Cargando las cuentas…</p> : tables.length === 0 ? <section className="payment-empty"><ReceiptText size={28} /><h2>No hay cuentas abiertas</h2><p>Cuando una mesa envíe pedidos, aquí podrás revisar y registrar sus pagos.</p></section> : <div className="payment-layout">
       <section className="payment-table-list"><div className="payment-list-heading"><h2>Cuentas abiertas</h2><span>{tables.length}</span></div>
         {tables.map((table) => <button key={`${table.floorId}:${table.tableId}`} className={`payment-table-option ${selectedKey === `${table.floorId}:${table.tableId}` ? "selected" : ""}`} onClick={() => { setSelectedKey(`${table.floorId}:${table.tableId}`); setCustomer(""); }}>
@@ -174,7 +179,7 @@ function PaymentDashboard({ csrfToken, canManage, canManageOrders, categories, p
           <div className="payment-form-heading"><h3>Registrar un pago</h3><span>Se registra en caja, no procesa cargos bancarios.</span></div>
           <label>Cobrar a<select value={customer} onChange={(event) => setCustomer(event.target.value)}><option value="">Toda la mesa</option>{customerNames.map((name) => <option value={name} key={name}>{name}</option>)}</select></label>
           <div className="payment-input-row"><label>Monto<input type="number" min="0.01" max={dueForSelection.toFixed(2)} step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label><label>Método<select value={method} onChange={(event) => setMethod(event.target.value as PaymentRecord["method"])}><option value="cash">Efectivo</option><option value="sinpe">SINPE Móvil</option><option value="card">Tarjeta · datáfono</option></select></label></div>
-          {method === "cash" && <div className="payment-input-row"><label>Efectivo recibido<input type="number" min={amount || "0.01"} step="0.01" value={cashReceived} onChange={(event) => setCashReceived(event.target.value)} required /></label><span className="counter-change">Cambio <strong>{formatMoney(Math.max(0, Number(cashReceived || 0) - Number(amount || 0)))}</strong></span></div>}
+          {method === "cash" && <CashTender amount={Number(amount || 0)} value={cashReceived} onChange={setCashReceived} />}
           {method === "sinpe" && <div className="payment-input-row"><label>Referencia SINPE<input value={sinpeReference} onChange={(event) => setSinpeReference(event.target.value)} maxLength={80} required /></label><label>Teléfono del pagador<input type="tel" value={payerPhone} onChange={(event) => setPayerPhone(event.target.value)} maxLength={24} required /></label></div>}
           {method === "card" && <div className="payment-input-row"><label>Autorización del datáfono<input value={cardReference} onChange={(event) => setCardReference(event.target.value)} maxLength={80} required /></label><label>Marca<select value={cardBrand} onChange={(event) => setCardBrand(event.target.value)}><option value="visa">Visa</option><option value="mastercard">Mastercard</option><option value="amex">American Express</option><option value="other">Otra</option></select></label><label>Últimos 4 (opcional)<input inputMode="numeric" pattern="[0-9]{4}" maxLength={4} value={lastFour} onChange={(event) => setLastFour(event.target.value)} /></label></div>}
           <button className="button button-dark" type="submit" disabled={saving || dueForSelection <= 0}>{saving ? "Guardando…" : `Registrar ${formatMoney(Number(amount || 0))}`}</button>

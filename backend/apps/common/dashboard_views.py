@@ -67,6 +67,7 @@ def _business_profile_json(profile):
         "receiptFooter": profile.receipt_footer,
         "themePalette": profile.theme_palette or {},
         "requireGuestOrderApproval": profile.require_guest_order_approval,
+        "requireCardRequestDetails": profile.require_card_request_details,
     }
 
 
@@ -267,6 +268,7 @@ def dashboard_business(request):
         "receiptPaperWidth", "receiptFooter",
         "themePalette",
         "requireGuestOrderApproval",
+        "requireCardRequestDetails",
     }
     if set(data) - allowed_fields:
         return JsonResponse({"error": "La solicitud contiene campos no permitidos."}, status=400)
@@ -292,6 +294,7 @@ def dashboard_business(request):
         ("taxEnabled", "tax_enabled"),
         ("serviceChargeEnabled", "service_charge_enabled"),
         ("requireGuestOrderApproval", "require_guest_order_approval"),
+        ("requireCardRequestDetails", "require_card_request_details"),
     ):
         value = data.get(field, getattr(profile, model_field))
         if not isinstance(value, bool):

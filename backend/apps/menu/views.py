@@ -1,12 +1,12 @@
 import json
 from decimal import ROUND_HALF_UP
-from datetime import date, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.http import JsonResponse
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Avg, Sum
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_protect
@@ -14,7 +14,7 @@ from django.views.decorators.http import require_http_methods
 
 from apps.restaurants.models import BusinessProfile
 
-from .models import DailyProductStock, Ingredient, InventoryMovement, MenuCategory, MenuProduct, MenuProductImage, ProductDiscount, ProductIngredient, ProductReview
+from .models import DailyProductStock, Ingredient, InventoryBatch, InventoryMovement, MenuCategory, MenuProduct, MenuProductImage, ProductDiscount, ProductIngredient, ProductReview, Supplier
 from .pricing import discount_is_active, effective_price
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -72,6 +72,17 @@ def _stock_balances(ingredient_ids):
     }
 
 
+def _usable_stock_balances(ingredient_ids):
+    balances = _stock_balances(ingredient_ids)
+    expired = InventoryBatch.objects.filter(
+        ingredient_id__in=ingredient_ids, expires_on__lt=timezone.localdate(), remaining_quantity__gt=0,
+    ).values("ingredient_id").annotate(balance=Sum("remaining_quantity"))
+    for row in expired:
+        ingredient_id = row["ingredient_id"]
+        balances[ingredient_id] = max(Decimal("0"), balances.get(ingredient_id, Decimal("0")) - row["balance"])
+    return balances
+
+
 def _product_json(product, now=None, include_inventory=False, balances=None, daily_committed=None, public=False):
     try:
         discount = product.discount_schedule
@@ -115,7 +126,7 @@ def _product_json(product, now=None, include_inventory=False, balances=None, dai
     if include_inventory:
         recipe_lines = list(product.recipe_lines.select_related("ingredient"))
         ingredient_ids = [line.ingredient_id for line in recipe_lines]
-        stock = balances if balances is not None else _stock_balances(ingredient_ids)
+        stock = balances if balances is not None else _usable_stock_balances(ingredient_ids)
         servings = []
         recipe = []
         ingredient_cost = Decimal("0")
@@ -317,16 +328,83 @@ def _inventory_allowed(request, manage=False):
 
 
 def _ingredient_json(ingredient, stock):
+    today = timezone.localdate()
+    batches = [batch for batch in ingredient.batches.all() if batch.remaining_quantity > 0]
+    expired = sum((batch.remaining_quantity for batch in batches if batch.expires_on and batch.expires_on < today), Decimal("0"))
+    usable = max(Decimal("0"), stock - expired)
     return {
         "id": str(ingredient.pk),
         "name": ingredient.name,
         "baseUnit": ingredient.base_unit,
         "stock": float(stock),
+        "usableStock": float(usable),
         "lowStockThreshold": float(ingredient.low_stock_threshold),
         "averageUnitCost": float(ingredient.average_unit_cost),
         "stockCost": float((stock * ingredient.average_unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
-        "isLowStock": stock <= ingredient.low_stock_threshold,
+        "isLowStock": usable <= ingredient.low_stock_threshold,
+        "supplierIds": [str(supplier.pk) for supplier in ingredient.suppliers.all()],
+        "batches": [{
+            "id": batch.pk,
+            "remaining": float(batch.remaining_quantity),
+            "expiresOn": batch.expires_on.isoformat() if batch.expires_on else None,
+            "daysUntilExpiry": (batch.expires_on - today).days if batch.expires_on else None,
+        } for batch in batches],
     }
+
+
+def _supplier_json(supplier):
+    return {
+        "id": str(supplier.pk),
+        "name": supplier.name,
+        "phone": supplier.phone,
+        "email": supplier.email,
+        "notes": supplier.notes,
+    }
+
+
+def _save_supplier(supplier, payload):
+    for field, limit in (("name", 120), ("phone", 40), ("email", 254), ("notes", 2000)):
+        value = payload.get(field, getattr(supplier, field))
+        if not isinstance(value, str) or len(value.strip()) > limit or (field == "name" and not value.strip()):
+            raise ValueError(f"El campo {field} no es válido.")
+        setattr(supplier, field, value.strip())
+    supplier.full_clean(validate_unique=False)
+    supplier.save()
+
+
+@require_http_methods(["GET", "POST"])
+@csrf_protect
+def suppliers(request):
+    permission = "manage_purchasing" if request.method == "POST" else "view_purchasing"
+    if not (_permitted(request, permission) or (request.method == "GET" and _permitted(request, "manage_purchasing"))):
+        return JsonResponse({"error": "No tienes permiso para consultar o administrar proveedores."}, status=401 if not request.user.is_authenticated else 403)
+    if request.method == "GET":
+        return JsonResponse({"suppliers": [_supplier_json(item) for item in Supplier.objects.all()]})
+    try:
+        supplier = Supplier()
+        _save_supplier(supplier, _read_payload(request))
+    except (ValueError, ValidationError) as error:
+        return JsonResponse({"error": "; ".join(error.messages) if isinstance(error, ValidationError) else str(error)}, status=400)
+    except IntegrityError:
+        return JsonResponse({"error": "Ya existe un proveedor con ese nombre."}, status=409)
+    return JsonResponse({"supplier": _supplier_json(supplier)}, status=201)
+
+
+@require_http_methods(["PATCH"])
+@csrf_protect
+def supplier_detail(request, supplier_id):
+    if not _permitted(request, "manage_purchasing"):
+        return JsonResponse({"error": "No tienes permiso para administrar proveedores."}, status=401 if not request.user.is_authenticated else 403)
+    try:
+        supplier = Supplier.objects.get(pk=supplier_id)
+        _save_supplier(supplier, _read_payload(request))
+    except Supplier.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el proveedor."}, status=404)
+    except (ValueError, ValidationError) as error:
+        return JsonResponse({"error": "; ".join(error.messages) if isinstance(error, ValidationError) else str(error)}, status=400)
+    except IntegrityError:
+        return JsonResponse({"error": "Ya existe un proveedor con ese nombre."}, status=409)
+    return JsonResponse({"supplier": _supplier_json(supplier)})
 
 
 def _validate_discount(payload):
@@ -414,7 +492,7 @@ def menu_catalog(request):
         for product in products
         for line in (product.recipe_lines.all() if include_inventory else [])
     }
-    balances = _stock_balances(ingredient_ids) if ingredient_ids else {}
+    balances = _usable_stock_balances(ingredient_ids) if ingredient_ids else {}
     profile = BusinessProfile.get_current()
     return JsonResponse({
         "categories": [_category_json(category) for category in MenuCategory.objects.all()],
@@ -452,6 +530,7 @@ def product_reviews(request, product_id):
             {
                 "rating": review.rating,
                 "comment": review.comment,
+                "displayName": review.display_name,
                 "createdAt": review.created_at.isoformat(),
             }
             for review in reviews[:30]
@@ -598,6 +677,63 @@ def product_discount(request, product_id):
     return JsonResponse({"product": _product_json(product)})
 
 
+@require_http_methods(["POST"])
+@csrf_protect
+def expiry_promotion(request, product_id):
+    if not _permitted(request, "manage_menu") or not _inventory_allowed(request):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "Necesitas permiso para administrar el menú y consultar el inventario."}, status=status)
+    try:
+        payload = _read_payload(request)
+        if not isinstance(payload, dict) or set(payload) != {"batchId", "percentage", "endsOn", "endsAt"}:
+            raise ValueError("Completa el porcentaje, lote y finalización de la promoción.")
+        batch_id = payload["batchId"]
+        if type(batch_id) is not int or not 1 <= batch_id <= 9223372036854775807:
+            raise ValueError("Selecciona un lote válido.")
+        now = timezone.localtime()
+        values = _validate_discount({
+            "kind": "percent", "value": payload["percentage"], "reason": "Liquidación",
+            "startsOn": now.date().isoformat(), "startsAt": now.strftime("%H:%M"),
+            "endsOn": payload["endsOn"], "endsAt": payload["endsAt"],
+            "recurrence": "once", "weekdays": [], "active": True,
+        })
+        end = timezone.make_aware(datetime.combine(values["ends_on"], values["ends_at"]))
+        if end <= now:
+            raise ValueError("La finalización debe ser posterior a la hora actual del restaurante.")
+        with transaction.atomic():
+            product = MenuProduct.objects.select_for_update().get(pk=product_id)
+            if not product.available:
+                raise ValueError("El producto no está disponible en el menú.")
+            if ProductDiscount.objects.filter(product=product).exists():
+                return JsonResponse({"error": "El producto ya tiene una promoción; se conservó sin cambios."}, status=409)
+            batch = InventoryBatch.objects.select_related("ingredient").get(pk=batch_id)
+            Ingredient.objects.select_for_update().get(pk=batch.ingredient_id)
+            batch.refresh_from_db()
+            today = timezone.localdate()
+            if not batch.expires_on or not today <= batch.expires_on <= today + timedelta(days=7) or batch.remaining_quantity <= 0:
+                raise ValueError("El lote ya no está disponible o no vence durante los próximos siete días.")
+            if not ProductIngredient.objects.filter(product=product, ingredient_id=batch.ingredient_id).exists():
+                raise ValueError("El insumo de este lote ya no está vinculado a la receta del producto.")
+            discount = ProductDiscount(product=product, **values)
+            discount.full_clean(exclude=["product"])
+            discount.save(force_insert=True)
+    except MenuProduct.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el producto."}, status=404)
+    except InventoryBatch.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el lote."}, status=404)
+    except IntegrityError:
+        if ProductDiscount.objects.filter(product_id=product_id).exists():
+            return JsonResponse({"error": "El producto ya tiene una promoción; se conservó sin cambios."}, status=409)
+        raise
+    except (ValueError, ValidationError) as error:
+        message = "; ".join(error.messages) if isinstance(error, ValidationError) else str(error)
+        return JsonResponse({"error": message}, status=400)
+    product = MenuProduct.objects.select_related("category", "discount_schedule").prefetch_related(
+        "gallery_images", "recipe_lines__ingredient",
+    ).get(pk=product.pk)
+    return JsonResponse({"product": _product_json(product, include_inventory=True)}, status=201)
+
+
 @require_http_methods(["GET", "POST"])
 @csrf_protect
 def inventory(request):
@@ -605,7 +741,7 @@ def inventory(request):
         status = 401 if not request.user.is_authenticated else 403
         return JsonResponse({"error": "No tienes permiso para consultar o administrar el inventario."}, status=status)
     if request.method == "GET":
-        ingredients = list(Ingredient.objects.all())
+        ingredients = list(Ingredient.objects.prefetch_related("suppliers", "batches"))
         balances = _stock_balances([item.pk for item in ingredients])
         movements = InventoryMovement.objects.select_related("ingredient")[:100]
         return JsonResponse({
@@ -637,7 +773,7 @@ def inventory(request):
             base_unit=base_unit,
             low_stock_threshold=threshold.quantize(Decimal("0.001")),
         )
-    except ValueError as error:
+    except (ValueError, InvalidOperation, TypeError) as error:
         return JsonResponse({"error": str(error)}, status=400)
     except IntegrityError:
         return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
@@ -653,6 +789,19 @@ def inventory_ingredient_detail(request, ingredient_id):
     try:
         ingredient = Ingredient.objects.get(pk=ingredient_id)
         payload = _read_payload(request)
+        supplier_ids = payload.get("supplierIds")
+        selected_suppliers = None
+        if "supplierIds" in payload:
+            if not (_permitted(request, "view_purchasing") or _permitted(request, "manage_purchasing")):
+                return JsonResponse({"error": "Necesitas permiso para consultar proveedores."}, status=403)
+            if not isinstance(supplier_ids, list) or any(
+                not isinstance(item, str) or not item.isascii() or not item.isdigit() or len(item) > 18
+                for item in supplier_ids
+            ) or len(set(supplier_ids)) != len(supplier_ids):
+                raise ValueError("Selecciona proveedores válidos.")
+            selected_suppliers = list(Supplier.objects.filter(pk__in=[int(item) for item in supplier_ids]))
+            if len(selected_suppliers) != len(supplier_ids):
+                raise ValueError("Uno de los proveedores seleccionados ya no existe.")
         name = payload.get("name", ingredient.name)
         threshold = Decimal(str(payload.get("lowStockThreshold", ingredient.low_stock_threshold)))
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
@@ -661,7 +810,10 @@ def inventory_ingredient_detail(request, ingredient_id):
             raise ValueError("El mínimo de inventario no es válido.")
         ingredient.name = name.strip()
         ingredient.low_stock_threshold = threshold.quantize(Decimal("0.001"))
-        ingredient.save(update_fields=["name", "low_stock_threshold", "updated_at"])
+        with transaction.atomic():
+            ingredient.save(update_fields=["name", "low_stock_threshold", "updated_at"])
+            if selected_suppliers is not None:
+                ingredient.suppliers.set(selected_suppliers)
     except Ingredient.DoesNotExist:
         return JsonResponse({"error": "No se encontró el insumo."}, status=404)
     except (ValueError, InvalidOperation, TypeError) as error:
@@ -670,6 +822,41 @@ def inventory_ingredient_detail(request, ingredient_id):
         return JsonResponse({"error": "Ya existe un insumo con ese nombre."}, status=409)
     balance = _stock_balances([ingredient.pk]).get(ingredient.pk, Decimal("0"))
     return JsonResponse({"ingredient": _ingredient_json(ingredient, balance)})
+
+
+def _parse_batch_expiry(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("La fecha de vencimiento no es válida.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("La fecha de vencimiento no es válida.") from None
+
+
+@require_http_methods(["PATCH"])
+@csrf_protect
+def inventory_batch_detail(request, batch_id):
+    if not _inventory_allowed(request, manage=True):
+        status = 401 if not request.user.is_authenticated else 403
+        return JsonResponse({"error": "No tienes permiso para administrar el inventario."}, status=status)
+    try:
+        payload = _read_payload(request)
+        if "expiresOn" not in payload:
+            raise ValueError("Indica la fecha de vencimiento del lote.")
+        expires_on = _parse_batch_expiry(payload["expiresOn"])
+        with transaction.atomic():
+            ingredient_id = InventoryBatch.objects.values_list("ingredient_id", flat=True).get(pk=batch_id)
+            Ingredient.objects.select_for_update().get(pk=ingredient_id)
+            batch = InventoryBatch.objects.select_for_update().get(pk=batch_id, ingredient_id=ingredient_id)
+            batch.expires_on = expires_on
+            batch.save(update_fields=["expires_on"])
+    except InventoryBatch.DoesNotExist:
+        return JsonResponse({"error": "No se encontró el lote."}, status=404)
+    except ValueError as error:
+        return JsonResponse({"error": str(error)}, status=400)
+    return JsonResponse({"batchId": batch.pk, "expiresOn": expires_on.isoformat() if expires_on else None})
 
 
 @require_http_methods(["POST"])
@@ -686,6 +873,7 @@ def inventory_purchase(request, ingredient_id):
             total_cost = Decimal(str(payload.get("totalCost")))
             unit = payload.get("unit", ingredient.base_unit)
             note = payload.get("note", "")
+            expires_on = _parse_batch_expiry(payload.get("expiresOn"))
             if not isinstance(note, str) or len(note.strip()) > 240:
                 raise ValueError("La nota de la compra no puede superar 240 caracteres.")
             if unit not in UNIT_CONVERSIONS or UNIT_CONVERSIONS[unit][0] != ingredient.base_unit:
@@ -710,6 +898,10 @@ def inventory_purchase(request, ingredient_id):
                 quantity_change=base_quantity,
                 total_cost=total_cost.quantize(Decimal("0.01")),
                 note=note.strip(),
+            )
+            InventoryBatch.objects.create(
+                ingredient=ingredient, purchase=movement,
+                initial_quantity=base_quantity, remaining_quantity=base_quantity, expires_on=expires_on,
             )
             stock = current_stock + base_quantity
     except Ingredient.DoesNotExist:

@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
-  Bell,
   Boxes,
   ChevronDown,
   ChefHat,
@@ -39,12 +38,16 @@ import DashboardAccess from "../features/DashboardAccess";
 import BusinessSettings from "../features/BusinessSettings";
 import StaffManagement from "../features/StaffManagement";
 import PaymentDashboard from "../features/PaymentDashboard";
+import CounterCheckout from "../features/CounterCheckout";
 import TablePaymentModal from "../features/TablePaymentModal";
 import ExpensesDashboard from "../features/ExpensesDashboard";
 import KitchenDashboard from "../features/KitchenDashboard";
 import ReceiptsArchive from "../features/ReceiptsArchive";
 import OrderHistory from "../features/OrderHistory";
 import InventoryDashboard from "../features/InventoryDashboard";
+import { validateInventoryIngredients } from "../features/inventoryAlerts";
+import SuppliersDashboard from "../features/SuppliersDashboard";
+import NotificationsBell from "../features/NotificationsBell";
 import AnalyticsDashboard from "../features/AnalyticsDashboard";
 import { CurrencyProvider, useCurrency } from "./currency";
 import { DashboardRequestError, dashboardRequest, dashboardUpload, fetchAuthStatus, type DashboardAuthStatus } from "./api";
@@ -54,7 +57,7 @@ const DeliveryStore = lazy(() => import("../features/DeliveryStore"));
 const DeliveryRider = lazy(() => import("../features/DeliveryRider"));
 const DeliveryDashboard = lazy(() => import("../features/DeliveryDashboard"));
 
-export type Section = "inicio" | "salon" | "pedidos" | "delivery" | "historial" | "cocina" | "menu" | "inventario" | "qr" | "cobros" | "facturas" | "gastos" | "costos" | "negocio" | "usuarios" | "analisis-productos" | "analisis-ingresos" | "cliente";
+export type Section = "inicio" | "salon" | "pedidos" | "pos" | "delivery" | "historial" | "cocina" | "menu" | "inventario" | "proveedores" | "qr" | "cobros" | "facturas" | "gastos" | "costos" | "negocio" | "usuarios" | "analisis-productos" | "analisis-ingresos" | "cliente";
 
 type GuestSessionStatus = "loading" | "not_started" | "requesting" | "awaiting_approval" | "rejected" | "open" | "closed" | "unavailable";
 type GuestTableSession = {
@@ -71,7 +74,10 @@ type GuestTableSession = {
 type GuestSessionResponse = {
   status: "not_started" | "open" | "closed";
   session: GuestTableSession | null;
+  acceptingGuests?: boolean;
+  closedForClient?: boolean;
   finalReceipt?: GuestPaymentReceipt | null;
+  receipts?: GuestPaymentReceipt[];
   requireOrderApproval: boolean;
 };
 
@@ -94,6 +100,7 @@ function getGuestClientId(): string {
 }
 
 const navigation = [
+  { id: "pos", label: "POS", description: "Ventas de mostrador", icon: Store, group: "TRABAJO DIARIO", permission: "view_payments" },
   { id: "inicio", label: "Resumen", description: "Ventas y actividad", icon: LayoutDashboard, group: "TRABAJO DIARIO", permission: "view_dashboard" },
   { id: "salon", label: "Plano del salón", description: "Mesas y distribución", icon: Table2, group: "TRABAJO DIARIO", permission: "view_floorplan" },
   { id: "pedidos", label: "Pedidos", description: "Órdenes y entregas", icon: ShoppingBag, badge: "4", group: "TRABAJO DIARIO", permission: "view_orders" },
@@ -104,8 +111,9 @@ const navigation = [
   { id: "facturas", label: "Comprobantes", description: "Ventas guardadas", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_payments" },
   { id: "gastos", label: "Gastos", description: "Pagos del negocio", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_expenses" },
   { id: "costos", label: "Costos", description: "Producción y operación", icon: ReceiptText, group: "CAJA Y FINANZAS", permission: "view_expenses" },
-  { id: "menu", label: "Menú digital", description: "Productos y categorías", icon: MenuIcon, group: "CATÁLOGO", permission: "view_menu" },
+  { id: "menu", label: "Menú", description: "Productos y categorías", icon: MenuIcon, group: "CATÁLOGO", permission: "view_menu" },
   { id: "inventario", label: "Insumos", description: "Inventario, compras y recetas", icon: Boxes, group: "CATÁLOGO", permission: "view_inventory" },
+  { id: "proveedores", label: "Proveedores", description: "Contactos para compras", icon: Truck, group: "CATÁLOGO", permission: "view_purchasing" },
   { id: "analisis-productos", label: "Análisis de productos", description: "Más vendidos y observados", icon: Eye, group: "REPORTES", permission: "view_dashboard" },
   { id: "analisis-ingresos", label: "Análisis de ingresos", description: "Ingresos por período", icon: BarChart3, group: "REPORTES", permission: "view_dashboard" },
   { id: "qr", label: "Mesas y QR", description: "Accesos de las mesas", icon: QrCode, group: "CONFIGURACIÓN", permission: "view_floorplan" },
@@ -117,6 +125,7 @@ const titles: Record<Section, string> = {
   inicio: "Resumen",
   salon: "Plano del salón",
   pedidos: "Pedidos",
+  pos: "POS",
   delivery: "Delivery",
   historial: "Historial de pedidos",
   cocina: "Comanda de cocina",
@@ -124,10 +133,11 @@ const titles: Record<Section, string> = {
   facturas: "Comprobantes guardados",
   gastos: "Gastos",
   costos: "Costos",
-  menu: "Menú digital",
+  menu: "Menú",
   "analisis-productos": "Análisis de productos",
   "analisis-ingresos": "Análisis de ingresos",
   inventario: "Insumos",
+  proveedores: "Proveedores",
   qr: "Mesas y QR",
   negocio: "Datos del negocio",
   usuarios: "Gestión de usuarios",
@@ -142,9 +152,13 @@ function AppContent() {
   const [fullscreenError, setFullscreenError] = useState("");
   const [shutdownError, setShutdownError] = useState("");
   const [shutdownPending, setShutdownPending] = useState(false);
+  const [shutdownComplete, setShutdownComplete] = useState(false);
   const [categories, setCategories] = useState<MenuCategory[]>([]);
   const [products, setProducts] = useState<MenuProduct[]>([]);
+  const [catalogReady, setCatalogReady] = useState(false);
   const [inventoryIngredients, setInventoryIngredients] = useState<InventoryIngredient[]>([]);
+  const [inventoryReady, setInventoryReady] = useState(false);
+  const [inventorySyncError, setInventorySyncError] = useState("");
   const [pricing, setPricing] = useState<FeeSettings>({
     taxEnabled: false,
     taxRate: 13,
@@ -154,6 +168,10 @@ function AppContent() {
   const [orders, setOrders] = useState<GuestOrder[]>([]);
   const [floorOrderCounts, setFloorOrderCounts] = useState<FloorOrderCount[]>([]);
   const [restaurantFloors, setRestaurantFloors] = useState<RestaurantFloor[]>([]);
+  const [notificationOrdersReady, setNotificationOrdersReady] = useState(false);
+  const [notificationFloorsReady, setNotificationFloorsReady] = useState(false);
+  const [notificationSyncError, setNotificationSyncError] = useState("");
+  const [notificationFloorError, setNotificationFloorError] = useState("");
   const [catalogError, setCatalogError] = useState("");
   const [ordersError, setOrdersError] = useState("");
   const [publicCsrfToken, setPublicCsrfToken] = useState("");
@@ -171,8 +189,9 @@ function AppContent() {
   }>({ floorId: "salon-principal", floorName: "Salón principal", tableId: 4, tableName: "Mesa 04", seats: 6 });
   const [customerSessionId, setCustomerSessionId] = useState("");
   const [customerAccessName, setCustomerAccessName] = useState("");
+  const [customerLocationEnabled, setCustomerLocationEnabled] = useState(true);
   const [guestClientId] = useState(getGuestClientId);
-  const [customerFinalReceipt, setCustomerFinalReceipt] = useState<GuestPaymentReceipt | null>(null);
+  const [customerReceipts, setCustomerReceipts] = useState<GuestPaymentReceipt[]>([]);
   const [customerOrders, setCustomerOrders] = useState<GuestOrder[]>([]);
   const [customerMembers, setCustomerMembers] = useState<string[]>([]);
   const [customerError, setCustomerError] = useState("");
@@ -198,7 +217,9 @@ function AppContent() {
   const appShellRef = useRef<HTMLDivElement>(null);
   const navigationMenuRef = useRef<HTMLDivElement>(null);
   const customerRouteRef = useRef("");
+  const guestCsrfPromise = useRef<Promise<{ csrfToken: string }> | null>(null);
   const customerAccessRequestInFlight = useRef(false);
+  const customerAccessRequestVersion = useRef(0);
   const guardedMenuUrlRef = useRef("");
   const publicMenu = window.location.pathname === "/menu" || window.location.pathname.startsWith("/menu/");
   const publicDeliveryStore = window.location.pathname === "/tienda" || window.location.pathname.startsWith("/tienda/");
@@ -344,20 +365,42 @@ function AppContent() {
   useEffect(() => {
     if (!authStatus?.authenticated || !authStatus.permissions.includes("view_inventory")) {
       setInventoryIngredients([]);
+      setInventoryReady(false);
       return;
     }
     let active = true;
-    dashboardRequest<{ ingredients: InventoryIngredient[] }>("/api/menu/inventory/", "GET", authStatus.csrfToken)
-      .then((result) => { if (active) setInventoryIngredients(result.ingredients); })
-      .catch((error: unknown) => {
-        if (active) console.error("No se pudieron cargar los insumos para las recetas.", error);
-      });
-    return () => { active = false; };
+    let inFlight = false;
+    const load = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const result = await dashboardRequest<{ ingredients: InventoryIngredient[] }>("/api/menu/inventory/", "GET", authStatus.csrfToken);
+        validateInventoryIngredients(result.ingredients);
+        if (active) {
+          setInventoryIngredients(result.ingredients);
+          setInventoryReady(true);
+          setInventorySyncError("");
+        }
+      } catch (error) {
+        if (active) {
+          setInventorySyncError(error instanceof Error ? error.message : "No se pudieron actualizar los avisos de inventario.");
+          console.error("No se pudieron cargar los insumos para las recetas.", error);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [authStatus]);
 
   useEffect(() => {
     if (!authStatus?.authenticated || publicMenu) return;
     let active = true;
+    setCatalogReady(false);
+    setNotificationOrdersReady(false);
+    setNotificationFloorsReady(false);
     const loadCatalog = async () => {
       if (!authStatus.permissions.some((permission) => ["view_menu", "view_orders"].includes(permission))) return;
       try {
@@ -365,6 +408,7 @@ function AppContent() {
         if (active) {
           setCategories(catalog.categories);
           setProducts(catalog.products);
+          setCatalogReady(true);
           setPricing(catalog.pricing);
           setCatalogError("");
         }
@@ -379,18 +423,31 @@ function AppContent() {
         if (active) {
           setOrders(result.orders);
           setFloorOrderCounts(result.floorOrderCounts ?? []);
+          setNotificationOrdersReady(true);
+          setNotificationSyncError("");
         }
       } catch (error) {
-        if (active) console.error("No se pudieron sincronizar los pedidos.", error);
+        if (active) {
+          setNotificationSyncError("No se pudieron actualizar los avisos de pedidos.");
+          console.error("No se pudieron sincronizar los pedidos.", error);
+        }
       }
     };
     const loadTables = async () => {
       if (!authStatus.permissions.some((permission) => ["view_floorplan", "view_orders", "manage_orders", "view_payments"].includes(permission))) return;
       try {
         const result = await dashboardRequest<{ floors: RestaurantFloor[] }>("/api/floorplan/tables/", "GET", authStatus.csrfToken);
-        if (active) setRestaurantFloors(result.floors);
+        if (active) {
+          setRestaurantFloors(result.floors);
+          setNotificationFloorsReady(true);
+          setNotificationFloorError("");
+        }
       } catch (error) {
-        if (active) console.error("No se pudieron cargar las mesas para pedidos y cobros.", error);
+        if (active) {
+          setNotificationFloorsReady(false);
+          setNotificationFloorError("No se pudieron cargar los pisos para actualizar llamadas y accesos.");
+          console.error("No se pudieron cargar las mesas para pedidos y cobros.", error);
+        }
       }
     };
     void loadCatalog();
@@ -429,7 +486,7 @@ function AppContent() {
       setCustomerAccessName("");
       setCustomerRequiresOrderApproval(true);
       setCustomerError("");
-      setCustomerFinalReceipt(null);
+      setCustomerReceipts([]);
       setCustomerSessionStatus("loading");
       customerAccessRequestInFlight.current = false;
       if (qrToken) {
@@ -442,6 +499,20 @@ function AppContent() {
         });
       }
     }
+    const csrfPromise = guestCsrfPromise.current ?? dashboardRequest<{ csrfToken: string }>("/api/guest/csrf/", "GET", "");
+    guestCsrfPromise.current = csrfPromise;
+    const clearCsrfPromise = () => {
+      if (guestCsrfPromise.current === csrfPromise) guestCsrfPromise.current = null;
+    };
+    void csrfPromise.then(clearCsrfPromise, clearCsrfPromise);
+    if (routeChanged && qrToken) {
+      void csrfPromise
+        .then((csrf) => dashboardRequest("/api/orders/guest/qr-scan/", "POST", csrf.csrfToken, { qrToken }))
+        .catch((error: unknown) => {
+          console.error("No se pudo notificar la lectura del QR.", error);
+          if (customerRouteRef.current === customerRouteKey) setCustomerError("No se pudo avisar al personal de la lectura del QR. Solicita ayuda al mesero.");
+        });
+    }
     if (qrToken && !guestClientId) {
       setCustomerSessionStatus("unavailable");
       setCustomerError("Este navegador no permite guardar la identificación necesaria para proteger tu mesa. Habilita el almacenamiento del sitio e inténtalo de nuevo.");
@@ -451,7 +522,7 @@ function AppContent() {
       try {
         const [catalog, csrf] = await Promise.all([
           dashboardRequest<{ categories: MenuCategory[]; products: MenuProduct[]; pricing: FeeSettings }>("/api/menu/", "GET", ""),
-          dashboardRequest<{ csrfToken: string }>("/api/guest/csrf/", "GET", ""),
+          csrfPromise,
         ]);
         if (active) {
           setCategories(catalog.categories);
@@ -464,6 +535,7 @@ function AppContent() {
       }
     };
     const loadTableOrders = async () => {
+      const requestVersion = customerAccessRequestVersion.current;
       if (!qrToken) {
         if (active) {
           setCustomerSessionId("");
@@ -475,9 +547,13 @@ function AppContent() {
       try {
         const sessionQuery = new URLSearchParams({ qrToken, clientId: guestClientId });
         const session = await dashboardRequest<GuestSessionResponse>(`/api/orders/guest/session/?${sessionQuery}`, "GET", "");
-        if (!active || customerAccessRequestInFlight.current) return;
+        if (!active || customerAccessRequestInFlight.current || requestVersion !== customerAccessRequestVersion.current) return;
+        if (typeof session.acceptingGuests !== "boolean") {
+          throw new Error("El servidor no coincide con esta versión. Pide al personal que actualice y reinicie Mesa.");
+        }
+        setCustomerLocationEnabled(session.acceptingGuests);
         if (active) setCustomerRequiresOrderApproval(session.requireOrderApproval);
-        setCustomerFinalReceipt(session.status === "closed" ? session.finalReceipt ?? null : null);
+        setCustomerReceipts(session.status === "closed" ? session.receipts ?? [] : []);
         if (active && session.session) {
           setCustomerSessionId(session.session.id);
           setCustomerAccessName(session.session.customerName);
@@ -489,6 +565,14 @@ function AppContent() {
             seats: 0,
             seatIndex: session.session.seatIndex,
           });
+        }
+        if (!session.acceptingGuests && (!session.closedForClient || session.session?.approvalStatus !== "approved")) {
+          setCustomerSessionStatus("unavailable");
+          setCustomerOrders([]);
+          setCustomerMembers([]);
+          setCustomerWaiterCall(null);
+          setCustomerError("Esta mesa o silla no está habilitada. Pide al personal que la habilite o escanea el QR de otra ubicación.");
+          return;
         }
         if (session.session?.approvalStatus === "rejected") {
           if (active) {
@@ -548,7 +632,7 @@ function AppContent() {
           qrToken,
         });
         const result = await dashboardRequest<{ table: typeof customerTable; orders: GuestOrder[]; members: string[]; waiterCall: WaiterCallInfo | null; requireOrderApproval: boolean }>(`/api/orders/guest/?${query}`, "GET", "");
-        if (active) {
+        if (active && !customerAccessRequestInFlight.current && requestVersion === customerAccessRequestVersion.current) {
           setCustomerRequiresOrderApproval(result.requireOrderApproval);
           setCustomerSessionId(result.table.sessionId ?? session.session.id);
           setCustomerTable(result.table);
@@ -559,7 +643,7 @@ function AppContent() {
           setCustomerError("");
         }
       } catch (error) {
-        if (active && !customerAccessRequestInFlight.current) {
+        if (active && !customerAccessRequestInFlight.current && requestVersion === customerAccessRequestVersion.current) {
           const sessionClosed = error instanceof DashboardRequestError && error.status === 410;
           const accessPending = error instanceof DashboardRequestError && error.status === 403;
           setCustomerSessionStatus(sessionClosed ? "closed" : accessPending ? "awaiting_approval" : "unavailable");
@@ -599,6 +683,8 @@ function AppContent() {
     const csrfToken = publicCsrfToken || authStatus?.csrfToken || "";
     if (!csrfToken) throw new Error("No se pudo preparar la sesión segura. Recarga el código QR e inténtalo de nuevo.");
 
+    const previousStatus = customerSessionStatus;
+    customerAccessRequestVersion.current += 1;
     customerAccessRequestInFlight.current = true;
     setCustomerSessionStatus("requesting");
     setCustomerError("");
@@ -633,9 +719,26 @@ function AppContent() {
       }
       setCustomerError("");
     } catch (error) {
-      setCustomerSessionStatus(error instanceof DashboardRequestError && error.status === 409 ? "unavailable" : "not_started");
+      setCustomerSessionStatus(previousStatus === "closed" ? "closed" : error instanceof DashboardRequestError && error.status === 409 ? "unavailable" : "not_started");
       setCustomerError(error instanceof Error ? error.message : "No se pudo enviar la solicitud de acceso.");
       throw error;
+    } finally {
+      customerAccessRequestInFlight.current = false;
+    }
+  };
+
+  const cancelCustomerAccess = async () => {
+    const qrToken = new URLSearchParams(window.location.search).get("qrToken") || "";
+    const csrfToken = publicCsrfToken || authStatus?.csrfToken || "";
+    if (!qrToken || !guestClientId || !csrfToken) throw new Error("No se pudo identificar tu solicitud. Recarga el código QR.");
+    customerAccessRequestVersion.current += 1;
+    customerAccessRequestInFlight.current = true;
+    try {
+      await dashboardRequest("/api/orders/guest/session/cancel/", "POST", csrfToken, { qrToken, clientId: guestClientId });
+      setCustomerSessionId("");
+      setCustomerAccessName("");
+      setCustomerSessionStatus("not_started");
+      setCustomerError("");
     } finally {
       customerAccessRequestInFlight.current = false;
     }
@@ -646,6 +749,7 @@ function AppContent() {
     const result = await dashboardRequest<{ categories: MenuCategory[]; products: MenuProduct[]; pricing: FeeSettings }>("/api/menu/?dashboard=1", "GET", authStatus.csrfToken);
     setCategories(result.categories);
     setProducts(result.products);
+    setCatalogReady(true);
     setPricing(result.pricing);
     setCatalogError("");
   };
@@ -726,6 +830,12 @@ function AppContent() {
     if (!authStatus) return;
     await dashboardRequest(`/api/menu/products/${productId}/discount/`, "PATCH", authStatus.csrfToken, discount);
     await loadCatalog();
+  };
+
+  const createExpiryPromotion = async (productId: string, promotion: { batchId: number; percentage: number; endsOn: string; endsAt: string }) => {
+    if (!authStatus) throw new Error("Inicia sesión para crear la promoción.");
+    const result = await dashboardRequest<{ product: MenuProduct }>(`/api/menu/products/${productId}/expiry-promotion/`, "POST", authStatus.csrfToken, promotion);
+    setProducts((current) => current.map((product) => product.id === productId ? result.product : product));
   };
 
   const deleteProductDiscount = async (productId: string) => {
@@ -853,7 +963,7 @@ function AppContent() {
     return dashboardRequest<{
       averageRating: number;
       reviewCount: number;
-      reviews: { rating: number; comment: string; createdAt: string }[];
+      reviews: { rating: number; comment: string; displayName: string; createdAt: string }[];
     }>(`/api/menu/products/${productId}/reviews/`, "GET", "");
   };
 
@@ -862,11 +972,11 @@ function AppContent() {
     if (!qrToken || !guestClientId) throw new Error("No se pudo identificar tu sesión de mesa.");
     const query = new URLSearchParams({ qrToken, clientId: guestClientId });
     return dashboardRequest<{
-      products: { productId: string; productName: string; customerName: string; rating: number | null; comment: string }[];
+      products: { productId: string; productName: string; customerName: string; rating: number | null; comment: string; displayName: string }[];
     }>(`/api/orders/guest/product-reviews/?${query}`, "GET", "");
   };
 
-  const submitGuestProductReview = async (productId: string, customerName: string, rating: number, comment: string) => {
+  const submitGuestProductReview = async (productId: string, customerName: string, rating: number, comment: string, displayName: string) => {
     const qrToken = new URLSearchParams(window.location.search).get("qrToken") || "";
     const csrfToken = publicCsrfToken || authStatus?.csrfToken || "";
     if (!qrToken || !csrfToken || !guestClientId) throw new Error("No se pudo identificar tu sesión de mesa.");
@@ -874,7 +984,7 @@ function AppContent() {
       "/api/orders/guest/product-reviews/",
       "POST",
       csrfToken,
-      { qrToken, clientId: guestClientId, productId: Number(productId), customerName, rating, comment },
+      { qrToken, clientId: guestClientId, productId: Number(productId), customerName, rating, comment, displayName },
     );
   };
 
@@ -1012,15 +1122,24 @@ function AppContent() {
     setShutdownPending(true);
     try {
       await dashboardRequest("/api/system/shutdown/", "POST", authStatus.csrfToken);
+      setShutdownComplete(true);
+      window.close();
     } catch (requestError) {
       setShutdownError(requestError instanceof Error ? requestError.message : "No se pudo apagar Mesa.");
       setShutdownPending(false);
     }
   };
 
+  if (shutdownComplete) {
+    return <main className="access-page"><section className="access-card"><h1>Mesa se está cerrando</h1><p>El servidor se apagará. Si tu navegador no cierra esta pestaña automáticamente, puedes cerrarla ahora.</p></section></main>;
+  }
   if (publicMenu || section === "cliente") {
-    return <CustomerMenu categories={categories} products={products} pricing={pricing} orders={customerOrders} members={customerMembers} table={customerTable} sessionId={customerSessionId} qrToken={new URLSearchParams(window.location.search).get("qrToken") || ""} sessionStatus={customerSessionStatus} accessRequestName={customerAccessName} finalReceipt={customerFinalReceipt} requireOrderApproval={customerRequiresOrderApproval} waiterCall={customerWaiterCall} businessName={businessName} logoUrl={businessLogoUrl} onPlaceOrder={createGuestOrder} onRequestAccess={requestCustomerAccess} onCallWaiter={callWaiter} onRequestPayment={createGuestPaymentRequest} onGetPaymentRequest={getGuestPaymentRequest} onRecordProductView={recordGuestProductView} onGetProductReviews={getPublicProductReviews} onGetEligibleReviews={getGuestProductReviews} onSubmitProductReview={submitGuestProductReview} orderError={customerError} theme={theme} showBack={!publicMenu} onToggleTheme={() => setTheme((current) => current === "dark" ? "light" : "dark")} onClose={() => {
+    return <CustomerMenu categories={categories} products={products} pricing={pricing} orders={customerOrders} members={customerMembers} table={customerTable} sessionId={customerSessionId} qrToken={new URLSearchParams(window.location.search).get("qrToken") || ""} sessionStatus={customerSessionStatus} locationEnabled={customerLocationEnabled} accessRequestName={customerAccessName} receipts={customerReceipts} requireOrderApproval={customerRequiresOrderApproval} waiterCall={customerWaiterCall} businessName={businessName} logoUrl={businessLogoUrl} onPlaceOrder={createGuestOrder} onRequestAccess={requestCustomerAccess} onCancelAccess={cancelCustomerAccess} onCallWaiter={callWaiter} onRequestPayment={createGuestPaymentRequest} onGetPaymentRequest={getGuestPaymentRequest} onRecordProductView={recordGuestProductView} onGetProductReviews={getPublicProductReviews} onGetEligibleReviews={getGuestProductReviews} onSubmitProductReview={submitGuestProductReview} orderError={customerError} theme={theme} showBack={!publicMenu} onToggleTheme={() => setTheme((current) => current === "dark" ? "light" : "dark")} onClose={() => {
       window.history.replaceState({}, "", "/");
+      if (authStatus?.permissions.some((permission) => ["view_menu", "view_orders"].includes(permission))) {
+        setCatalogReady(false);
+        void loadCatalog().catch((error: unknown) => setCatalogError(error instanceof Error ? error.message : "No se pudo cargar el catálogo."));
+      }
       setSection("inicio");
     }} />;
   }
@@ -1165,21 +1284,20 @@ function AppContent() {
             <button className="icon-button theme-toggle" aria-label={theme === "dark" ? "Cambiar a modo claro" : "Cambiar a modo oscuro"} title={theme === "dark" ? "Modo claro" : "Modo oscuro"} onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}>
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </button>
-            <button className="icon-button notification-button" aria-label="Notificaciones">
-              <Bell size={18} /><i />
-            </button>
+            <NotificationsBell csrfToken={authStatus.csrfToken} permissions={authStatus.permissions} orders={orders} ordersReady={notificationOrdersReady} floors={restaurantFloors} floorsReady={notificationFloorsReady} syncError={notificationSyncError} floorError={notificationFloorError} ingredients={inventoryIngredients} inventoryReady={inventoryReady} inventoryError={inventorySyncError} onNavigate={setSection} />
             <div className="topbar-divider" />
             <div className="date-label">{new Date().toLocaleDateString("es-MX", { day: "numeric", month: "long" })} <ChevronDown size={14} /></div>
           </div>
         </header>
         {fullscreenError && <p className="fullscreen-error" role="status">{fullscreenError}</p>}
         {shutdownError && <p className="fullscreen-error" role="alert">{shutdownError}</p>}
-        {section === "menu" && catalogError && <p className="page-content form-error" role="alert">{catalogError}</p>}
+        {["menu", "pos", "cobros"].includes(section) && catalogError && <p className="page-content form-error" role="alert">{catalogError}</p>}
         {ordersError && ["pedidos", "salon", "qr"].includes(section) && <p className="page-content form-error" role="alert">{ordersError}</p>}
 
-        {section === "inicio" && <Dashboard setSection={setSection} orders={orders} floors={restaurantFloors} />}
+        {section === "inicio" && <Dashboard setSection={setSection} orders={orders} floors={restaurantFloors} ingredients={inventoryIngredients} inventoryReady={inventoryReady} inventoryError={inventorySyncError} canViewInventory={hasPermission("view_inventory")} products={products} catalogReady={catalogReady} catalogError={catalogError} canViewCatalog={hasPermission("view_menu") || hasPermission("view_orders")} canManageMenu={hasPermission("manage_menu")} onCreateExpiryPromotion={createExpiryPromotion} />}
         {section === "salon" && <FloorPlan csrfToken={authStatus.csrfToken} editable={hasPermission("manage_floorplan")} orders={orders} floorOrderCounts={floorOrderCounts} canViewOrders={hasPermission("view_orders")} canManageOrders={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} canViewPayments={hasPermission("view_payments")} canManagePayments={hasPermission("manage_payments")} onOpenPayments={openPaymentPanel} onPaymentReviewed={refreshOrders} onCreateOrder={openOrderComposer} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onChangeOrderItemStatus={changeOrderItemStatus} />}
         {section === "pedidos" && <Orders csrfToken={authStatus.csrfToken} orders={orders} floors={restaurantFloors} categories={categories} products={products} pricing={pricing} initialTarget={orderTarget} onTargetUsed={() => setOrderTarget(null)} canManage={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} onChangeStatus={changeOrderItemStatus} canViewPayments={hasPermission("view_payments")} onCreateOrder={createOrder} onOpenPayments={openPaymentPanel} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onCloseSession={closeTableSession} onPaymentReviewed={refreshOrders} />}
+        {section === "pos" && <div className="page-content pos-page"><CounterCheckout csrfToken={authStatus.csrfToken} canCheckout={hasPermission("manage_payments") && hasPermission("manage_orders")} canManageCash={hasPermission("manage_payments")} categories={categories} products={products} pricing={pricing} onInventoryChanged={loadCatalog} /></div>}
         {section === "delivery" && <Suspense fallback={<section className="page-content delivery-loading">Cargando delivery…</section>}><DeliveryDashboard csrfToken={authStatus.csrfToken} /></Suspense>}
         {section === "historial" && <OrderHistory csrfToken={authStatus.csrfToken} />}
         {section === "cocina" && <KitchenDashboard orders={orders} onChangeStatus={changeOrderItemStatus} canUpdate={hasPermission("manage_kitchen")} onScanCode={scanOrderItemQr} businessName={businessName} logoUrl={businessLogoUrl} paperWidth={receiptPaperWidth} />}
@@ -1188,7 +1306,8 @@ function AppContent() {
         {section === "menu" && <MenuManagement categories={categories} products={products} ingredients={inventoryIngredients} onAddCategory={addCategory} onAddProduct={addProduct} onEditProduct={editProduct} onDeleteProduct={deleteProduct} onToggleAvailability={toggleProductAvailability} onSaveDiscount={saveProductDiscount} onDeleteDiscount={deleteProductDiscount} onPreview={openCustomerMenu} canManage={hasPermission("manage_menu")} canManageRecipes={hasPermission("manage_inventory")} />}
         {section === "analisis-productos" && <AnalyticsDashboard csrfToken={authStatus.csrfToken} kind="products" />}
         {section === "analisis-ingresos" && <AnalyticsDashboard csrfToken={authStatus.csrfToken} kind="income" />}
-        {section === "inventario" && <InventoryDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_inventory")} onInventoryChange={(ingredients) => { setInventoryIngredients(ingredients); void loadCatalog().catch((error) => console.error("No se pudo actualizar el costo y la disponibilidad de los productos.", error)); }} />}
+        {section === "inventario" && <InventoryDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_inventory")} canViewSuppliers={hasPermission("view_purchasing")} onInventoryChange={(ingredients) => { setInventoryIngredients(ingredients); void loadCatalog().catch((error) => console.error("No se pudo actualizar el costo y la disponibilidad de los productos.", error)); }} />}
+        {section === "proveedores" && <SuppliersDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_purchasing")} />}
         {section === "gastos" && <ExpensesDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_expenses")} isOwner={authStatus.isOwner} kind="expense" />}
         {section === "costos" && <ExpensesDashboard csrfToken={authStatus.csrfToken} canManage={hasPermission("manage_expenses")} isOwner={authStatus.isOwner} kind="cost" />}
         {section === "qr" && <FloorPlan csrfToken={authStatus.csrfToken} qrMode editable={hasPermission("manage_floorplan")} orders={orders} floorOrderCounts={floorOrderCounts} canViewOrders={hasPermission("view_orders")} canManageOrders={hasPermission("manage_orders")} canDeliver={hasPermission("deliver_orders")} canManageSessions={canManageTableSessions} canViewPayments={hasPermission("view_payments")} canManagePayments={hasPermission("manage_payments")} onOpenPayments={openPaymentPanel} onPaymentReviewed={refreshOrders} onCreateOrder={openOrderComposer} onApproveOrder={approveOrder} onReviewOrderItem={reviewOrderItem} onVoidOrder={voidOrder} onChangeOrderItemStatus={changeOrderItemStatus} />}

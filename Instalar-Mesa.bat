@@ -3,9 +3,13 @@ setlocal
 set "ROOT=%~dp0"
 set "EXE=%ROOT%release\Instalar-Mesa-Entorno.exe"
 
-if exist "%EXE%" (
-    "%EXE%" %*
-    exit /b %ERRORLEVEL%
+if not exist "%ROOT%packaging\bootstrap\MesaBootstrapper.cs" (
+    if exist "%EXE%" (
+        "%EXE%" %*
+        exit /b
+    )
+    echo No se encontro el codigo ni el ejecutable del instalador de Mesa.
+    exit /b 1
 )
 
 set "CSC="
@@ -15,6 +19,12 @@ if "%CSC%"=="" (
 )
 
 if "%CSC%"=="" (
+    if exist "%EXE%" (
+        echo No se encontro csc.exe; se usara el instalador previamente generado.
+        echo Si es una version anterior, puede ser necesario actualizarlo para instalar la voz.
+        "%EXE%" %*
+        exit /b
+    )
     echo No se encontro csc.exe en Windows.
     pause
     exit /b 1

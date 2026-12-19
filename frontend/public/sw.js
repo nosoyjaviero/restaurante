@@ -1,4 +1,4 @@
-const CACHE_NAME = "mesa-shell-v3";
+const CACHE_NAME = "mesa-shell-v4";
 const APP_SHELL = ["/", "/manifest.webmanifest", "/icons/mesa.svg", "/assets/app.js", "/assets/index.css"];
 
 self.addEventListener("install", (event) => {
@@ -21,21 +21,37 @@ self.addEventListener("fetch", (event) => {
   const requestUrl = new URL(event.request.url);
   if (event.request.method !== "GET" || requestUrl.origin !== self.location.origin || requestUrl.pathname.startsWith("/api/")) return;
 
-  if (event.request.mode === "navigate") {
+  if (event.request.mode === "navigate" || ["/assets/app.js", "/assets/index.css"].includes(requestUrl.pathname)) {
     event.respondWith(
       fetch(event.request)
-        .then((response) => {
-          if (response.ok) caches.open(CACHE_NAME).then((cache) => cache.put("/", response.clone()));
+        .then(async (response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(event.request.mode === "navigate" ? "/" : event.request, copy);
+            } catch (error) {
+              console.error("No se pudo actualizar la caché de Mesa.", error);
+            }
+          }
           return response;
         })
-        .catch(async () => (await caches.match("/")) ?? Response.error()),
+        .catch(async () => (await caches.match(event.request.mode === "navigate" ? "/" : event.request)) ?? Response.error()),
     );
     return;
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => cached ?? fetch(event.request).then((response) => {
-      if (response.ok) caches.open(CACHE_NAME).then((cache) => cache.put(event.request, response.clone()));
+    caches.match(event.request).then((cached) => cached ?? fetch(event.request).then(async (response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put(event.request, copy);
+        } catch (error) {
+          console.error("No se pudo guardar el recurso en caché.", error);
+        }
+      }
       return response;
     })),
   );

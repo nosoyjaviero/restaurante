@@ -59,6 +59,7 @@ rm -rf "$TAR_STAGE"
 mkdir -p "$TAR_STAGE"
 cp -R "$DIST_DIR/Mesa" "$TAR_STAGE/Mesa"
 cp "$ROOT_DIR/packaging/icons/mesa.png" "$TAR_STAGE/mesa.png"
+cp "$ROOT_DIR/packaging/bootstrap/install_linux_voice.sh" "$TAR_STAGE/install_linux_voice.sh"
 
 cat > "$TAR_STAGE/install.sh" << 'EOF'
 #!/usr/bin/env bash
@@ -104,6 +105,10 @@ DESKTOP
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+if ! bash "$SCRIPT_DIR/install_linux_voice.sh"; then
+  echo "[AVISO] Mesa se instaló, pero falta preparar la voz. Instala Speech Dispatcher y eSpeak NG y reinicia el navegador." >&2
 fi
 
 echo "Mesa instalada en: $INSTALL_DIR"
@@ -178,6 +183,7 @@ Section: utils
 Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: Mesa
+Depends: libnss3-tools, zenity | kdialog, speech-dispatcher, speech-dispatcher-espeak-ng, espeak-ng
 Description: Mesa - Gestión de restaurante, menú QR y punto de venta
  Aplicación local para administración de salón, menú digital QR,
  pedidos en cocina y cobros en red Wi-Fi privada.

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, CreditCard, Plus, QrCode, Search, ShoppingBag, UserCheck, Users, XCircle } from "lucide-react";
 import { useCurrency } from "../app/currency";
+import { dashboardRequest } from "../app/api";
 import { getSeatOrderStatus, isPaidAndDeliveredOrder, type FeeSettings, type GuestOrder, type OrderTarget, type RestaurantFloor, type MenuCategory, type MenuProduct } from "./models";
 import OrderComposer from "./OrderComposer";
 import QrScanner from "./QrScanner";
@@ -42,6 +43,42 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "delivered">("all");
+  const [blockedLocations, setBlockedLocations] = useState<{ floorId: string; tableId: number; seatIndex: number | null }[]>([]);
+  const [blockedError, setBlockedError] = useState("");
+  const [blockedRefresh, setBlockedRefresh] = useState(0);
+  const [reopening, setReopening] = useState(false);
+  const floorKey = floors.map((floor) => floor.id).sort().join("\u0000");
+  useEffect(() => {
+    if (!isWaiterApp || !canManageSessions) return;
+    let active = true;
+    const load = async () => {
+      try {
+        const results = await Promise.all((floorKey ? floorKey.split("\u0000") : []).map((floorId) =>
+          dashboardRequest<{ blockedAccess: typeof blockedLocations }>(`/api/orders/sessions/?${new URLSearchParams({ floorId })}`, "GET", csrfToken),
+        ));
+        if (results.some((result) => !Array.isArray(result.blockedAccess))) throw new Error("Actualiza y reinicia Mesa para consultar las ubicaciones bloqueadas.");
+        if (active) { setBlockedLocations(results.flatMap((result) => result.blockedAccess)); setBlockedError(""); }
+      } catch (error) {
+        if (active) setBlockedError(error instanceof Error ? error.message : "No se pudieron consultar las ubicaciones bloqueadas.");
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [csrfToken, floorKey, isWaiterApp, canManageSessions, blockedRefresh]);
+  const reopenLocation = async (location: { floorId: string; tableId: number; seatIndex: number | null }) => {
+    if (reopening) return;
+    setReopening(true);
+    setBlockedError("");
+    try {
+      await dashboardRequest("/api/orders/sessions/", "POST", csrfToken, { ...location, action: "open" });
+      setBlockedRefresh((value) => value + 1);
+    } catch (error) {
+      setBlockedError(error instanceof Error ? error.message : "No se pudo habilitar la ubicación.");
+    } finally {
+      setReopening(false);
+    }
+  };
   const activeOrders = useMemo(
     () => orders.filter((order) => !isPaidAndDeliveredOrder(order)),
     [orders],
@@ -166,6 +203,20 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
       </div>
       {composerError && !composerOpen && <p className="form-error" role="alert">{composerError}</p>}
       {isWaiterApp && canManage && <PaymentRequestInbox csrfToken={csrfToken} canReview title="Solicitudes de cobro de las mesas" onReviewed={onPaymentReviewed} />}
+      {isWaiterApp && canManageSessions && (blockedLocations.length > 0 || blockedError) && <section className="waiter-blocked-locations" aria-label="Ubicaciones no habilitadas">
+        <h2>Ubicaciones no habilitadas</h2>
+        <p>Habilita la ubicación cuando pueda recibir nuevos clientes.</p>
+        {blockedError && <p className="form-error" role="alert">{blockedError}</p>}
+        {blockedLocations.map((location) => {
+          const floor = floors.find((item) => item.id === location.floorId);
+          const table = floor?.tables.find((item) => item.id === location.tableId);
+          const parentBlocked = location.seatIndex !== null && blockedLocations.some((item) => item.floorId === location.floorId && item.tableId === location.tableId && item.seatIndex === null);
+          return <div key={`${location.floorId}:${location.tableId}:${location.seatIndex}`}>
+            <span>{floor?.name ?? location.floorId} · {table?.name ?? `Mesa ${location.tableId}`}{location.seatIndex !== null ? ` · Silla ${location.seatIndex + 1}` : ""}{parentBlocked ? " · Habilita primero la mesa" : ""}</span>
+            <button type="button" className="button button-light button-small" disabled={reopening || parentBlocked} onClick={() => void reopenLocation(location)}>Habilitar</button>
+          </div>;
+        })}
+      </section>}
       <section className="order-summary-strip">
         <div><span className="summary-icon amber"><ShoppingBag size={17} /></span><div><strong>{activeItems}</strong><span>Productos pendientes</span></div></div>
         <div><span className="summary-icon green"><Users size={17} /></span><div><strong>{groupedOrders.length}</strong><span>Mesas con pedidos</span></div></div>
@@ -195,7 +246,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
             <header><span className="table-order-icon"><Users size={17} /></span><div><h2>{tableName}</h2><span>{firstOrder.floorName ?? "Salón"} · {tableOrders.length} {tableOrders.length === 1 ? "comensal" : "comensales"} · {tableItems.reduce((sum, item) => sum + item.quantity, 0)} productos</span></div><strong>{formatMoney(tableTotal)}</strong></header>
             <div className="table-member-list">
               {tableOrders.map((order) => <section className="table-member" key={order.id}>
-                <div className={`member-order-heading seat-order-${getSeatOrderStatus([order])}`}><span className="customer-avatar">{order.customer.slice(0, 1).toUpperCase()}</span><strong>{order.customer}</strong><span>{order.seatIndex === null || order.seatIndex === undefined ? "Sin silla" : `Silla ${order.seatIndex + 1}`}</span><small>{new Date(order.createdAt).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}</small>{canManage && !order.isApproved && <span className="status-chip pending">Pendiente de aprobación</span>}{canManage && !order.isApproved && <button className="delivery-confirm" onClick={() => void runOrderAction(() => onApproveOrder(order.id))}><UserCheck size={12} /> Aprobar y enviar a cocina</button>}{canManage && !order.paid && <button className="order-void-action" onClick={() => void voidOrder(order)}><XCircle size={13} />{order.isApproved === false ? " Rechazar" : " Anular"}</button>}</div>
+                <div className={`member-order-heading seat-order-${getSeatOrderStatus([order])}`}><span className="customer-avatar">{order.customer.slice(0, 1).toUpperCase()}</span><strong>{order.customer}</strong><span>{order.seatIndex === null || order.seatIndex === undefined ? "Sin silla" : `Silla ${order.seatIndex + 1}`}</span><small>{new Date(order.createdAt).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}</small>{canManage && !order.isApproved && <span className="status-chip pending">Pendiente de aprobación</span>}{canManage && !order.isApproved && <button className="delivery-confirm" onClick={() => void runOrderAction(() => onApproveOrder(order.id))}><UserCheck size={12} /> Aprobar pedido</button>}{canManage && !order.paid && <button className="order-void-action" onClick={() => void voidOrder(order)}><XCircle size={13} />{order.isApproved === false ? " Rechazar" : " Anular"}</button>}</div>
                 {order.items.map((item) => {
                   const approvalStatus = item.approvalStatus ?? (order.isApproved === false ? "pending" : "approved");
                   const orderItemStatus = item.status === "delivered"
@@ -208,7 +259,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
                         ? "Preparando"
                         : "Por entregar";
                   return <div className={`member-order-item ${approvalStatus}`} key={item.id}>
-                    <span>{item.quantity}× {item.name}{approvalStatus === "rejected" && item.approvalReason && <small className="rejected-item-reason">{item.approvalReason}</small>}</span>
+                    <span>{item.quantity}× {item.name}{item.fulfillment === "waiter" && approvalStatus !== "rejected" && <small>Entrega directa del mesero · no pasa por cocina</small>}{approvalStatus === "rejected" && item.approvalReason && <small className="rejected-item-reason">{item.approvalReason}</small>}</span>
                     <span className={`status-chip ${approvalStatus === "pending" ? "pending" : approvalStatus === "rejected" ? "rejected" : item.status}`}>{approvalStatus === "pending" ? "Revisión" : approvalStatus === "rejected" ? "Rechazado" : orderItemStatus}</span>
                     <strong>{approvalStatus === "rejected" ? "Sin cobro" : formatMoney(item.quantity * item.unitPrice)}</strong>
                     {canManage && approvalStatus === "pending" && <div className="order-item-review-actions">
@@ -221,7 +272,7 @@ function Orders({ csrfToken, orders, floors, categories, products, pricing, init
                 })}
               </section>)}
             </div>
-            <footer><span><i /> {deliveredCount} de {itemCount} productos entregados · {formatMoney(outstanding)} pendiente</span><div>{canManage && <button onClick={() => openComposer(target)}><Plus size={13} /> Ordenar</button>}{canViewPayments && <button disabled={outstanding <= 0} onClick={() => onOpenPayments(target)}><CreditCard size={13} /> Cobrar</button>}{canManageSessions && hasOpenSession && <button onClick={() => void runOrderAction(() => onCloseSession(target))}><XCircle size={13} /> Cerrar sesión</button>}</div></footer>
+            <footer><span><i /> {deliveredCount} de {itemCount} productos entregados · {formatMoney(outstanding)} pendiente</span><div>{canManage && <button onClick={() => openComposer(target)}><Plus size={13} /> Ordenar</button>}{canViewPayments && <button disabled={outstanding <= 0} onClick={() => onOpenPayments(target)}><CreditCard size={13} /> Cobrar</button>}{canManageSessions && hasOpenSession && <button onClick={() => { if (window.confirm("Se cerrarán las sesiones de la mesa y el QR quedará deshabilitado hasta que vuelvas a habilitarlo. ¿Continuar?")) void runOrderAction(async () => { await onCloseSession(target); setBlockedRefresh((value) => value + 1); }); }}><XCircle size={13} /> Cerrar sesión</button>}</div></footer>
           </article>;
         })}
       </section> : <section className="payment-empty"><ShoppingBag size={28} /><h2>{activeOrders.length ? "No encontramos pedidos" : orders.length ? "No hay pedidos activos" : "Aún no hay pedidos"}</h2><p>{activeOrders.length ? "Cambia los filtros para ver más órdenes." : orders.length ? "Los pedidos pagados y entregados se conservan en Historial." : "Desde esta computadora puedes registrar pedidos en el panel."}</p>{canManage && !orders.length && <button className="button button-dark" onClick={() => openComposer(null)}><Plus size={15} /> Crear primer pedido</button>}</section>}

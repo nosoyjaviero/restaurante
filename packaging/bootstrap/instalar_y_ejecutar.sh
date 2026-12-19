@@ -197,6 +197,15 @@ fi
 npm --prefix frontend run build
 "$VENV_PY" packaging/generate_icons.py
 
+echo "Preparando voz local para los avisos..."
+if [ "$OS_NAME" = "Linux" ]; then
+  if ! bash "$LOCAL_PROJECT/packaging/bootstrap/install_linux_voice.sh"; then
+    echo "[AVISO] No se pudo instalar la voz. Instala Speech Dispatcher y eSpeak NG, y reinicia el navegador." >&2
+  fi
+else
+  echo "[AVISO] En macOS, si falta la voz en español, descárgala en Ajustes del Sistema > Accesibilidad > Contenido hablado > Voz del sistema."
+fi
+
 echo "[5/5] Creando acceso directo de Mesa..."
 if [ "$OS_NAME" = "Linux" ]; then
   BIN_DIR="$HOME/.local/bin"

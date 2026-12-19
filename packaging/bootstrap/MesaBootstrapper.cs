@@ -117,6 +117,21 @@ namespace MesaBootstrapper
                 Console.WriteLine("[4/5] Instalando dependencias del frontend y compilando interfaz...");
                 InstallAndBuildFrontend(npmCmd, localProject);
 
+                Console.WriteLine();
+                Console.WriteLine("Preparando voz local en espanol para los avisos...");
+                string voiceScript = Path.Combine(localProject, "packaging", "windows", "install_spanish_voice.ps1");
+                int voiceExit = RunProcess(
+                    "powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + voiceScript + "\"",
+                    localProject,
+                    false
+                );
+                if (voiceExit != 0)
+                {
+                    Console.WriteLine("  [AVISO] No se pudo instalar la voz (codigo " + voiceExit + ").");
+                    Console.WriteLine("  Instala Texto a voz en espanol en Configuracion > Hora e idioma y reinicia el navegador.");
+                }
+
                 RunChecked(
                     venvPython,
                     "packaging\\generate_icons.py",

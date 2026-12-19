@@ -40,6 +40,7 @@ Name: "firewall"; Description: "Permitir acceso Wi-Fi en red privada (necesario 
 
 [Files]
 Source: "{#SourceDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "install_spanish_voice.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -56,3 +57,22 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Mesa (Acceso Wi-Fi QR)"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveMesaFirewallRule"; Check: IsAdminInstallMode
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ResultCode := -1;
+    if not Exec(
+      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\install_spanish_voice.ps1') + '"',
+      '', SW_SHOW, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    begin
+      Log('No se pudo instalar la voz en español. Código: ' + IntToStr(ResultCode));
+      MsgBox('Mesa se instaló, pero no se pudo instalar la voz para los avisos. Revisa la conexión y los permisos o instala Texto a voz en español desde Configuración > Hora e idioma. Después reinicia el navegador.', mbInformation, MB_OK);
+    end;
+  end;
+end;

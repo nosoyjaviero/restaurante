@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +23,7 @@ if str(PACKAGING_DIR) not in sys.path:
 
 import generate_icons
 import launcher
+import certificate_trust
 
 
 class _MockHealthHandler(http.server.BaseHTTPRequestHandler):
@@ -170,6 +173,154 @@ class PackagingTests(unittest.TestCase):
             self.assertNotEqual(changed_certificate_path.read_bytes(), previous_certificate)
             self.assertEqual(changed_certificate.issuer, ca_certificate.subject)
             self.assertEqual(ca_path.read_bytes(), previous_ca)
+
+    def test_lan_certificate_is_reissued_if_the_local_ca_changes(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            data_dir, other_dir = Path(first), Path(second)
+            certificate_path, _ = launcher.ensure_lan_certificate(data_dir, "192.168.1.20")
+            old_certificate = certificate_path.read_bytes()
+            launcher.ensure_lan_certificate(other_dir, "192.168.1.20")
+            for name in ("ca-certificate.cer", "ca-private-key.pem"):
+                (data_dir / "tls" / name).write_bytes((other_dir / "tls" / name).read_bytes())
+
+            launcher.ensure_lan_certificate(data_dir, "192.168.1.20")
+            self.assertNotEqual(certificate_path.read_bytes(), old_certificate)
+            certificate = x509.load_pem_x509_certificate(certificate_path.read_bytes())
+            ca = x509.load_der_x509_certificate((data_dir / "tls" / "ca-certificate.cer").read_bytes())
+            certificate.verify_directly_issued_by(ca)
+
+    def test_windows_certificate_install_requires_confirmation_and_verifies_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "tls").mkdir()
+            (data_dir / "tls" / "ca-certificate.cer").write_bytes(b"public-ca")
+            with patch.object(certificate_trust, "_platform", return_value="windows"), \
+                 patch.object(certificate_trust, "_windows_trusted", side_effect=[False, True]), \
+                 patch.object(certificate_trust, "_ask_permission", return_value=True) as consent, \
+                 patch.object(certificate_trust, "_run") as run, \
+                 patch.dict(os.environ, {"SystemRoot": str(data_dir)}, clear=False):
+                self.assertTrue(certificate_trust.setup_desktop_trust(data_dir))
+                consent.assert_called_once()
+                self.assertEqual(run.call_args.args[0][1:4], ["-user", "-addstore", "Root"])
+
+    def test_untrusted_certificate_is_not_installed_without_consent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "tls").mkdir()
+            (data_dir / "tls" / "ca-certificate.cer").write_bytes(b"public-ca")
+            with patch.object(certificate_trust, "_platform", return_value="windows"), \
+                 patch.object(certificate_trust, "_windows_trusted", return_value=False), \
+                 patch.object(certificate_trust, "_ask_permission", return_value=False), \
+                 patch.object(certificate_trust, "_run") as run:
+                self.assertFalse(certificate_trust.setup_desktop_trust(data_dir))
+                run.assert_not_called()
+
+    def test_linux_installs_and_rechecks_selected_browser_databases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "tls").mkdir()
+            (data_dir / "tls" / "ca-certificate.cer").write_bytes(b"public-ca")
+            database = data_dir / "browser"
+            database.mkdir()
+            (database / "cert9.db").touch()
+            with patch.object(certificate_trust, "_platform", return_value="linux"), \
+                 patch.object(certificate_trust.shutil, "which", return_value="/usr/bin/certutil"), \
+                 patch.object(certificate_trust, "_linux_databases", return_value=[(database, False)]), \
+                 patch.object(certificate_trust, "_nss_trusted", side_effect=[False, False, True]), \
+                 patch.object(certificate_trust, "_ask_permission", return_value=True), \
+                 patch.object(certificate_trust, "_run") as run:
+                self.assertTrue(certificate_trust.setup_desktop_trust(data_dir))
+                self.assertIn("-A", run.call_args.args[0])
+                self.assertIn("C,,", run.call_args.args[0])
+
+    def test_linux_nss_trust_checks_certificate_as_well_as_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp)
+            (database / "cert9.db").touch()
+            listing = subprocess.CompletedProcess([], 0, stdout="Mesa local CA abc  C,,\n", stderr="")
+            public_cert = subprocess.CompletedProcess([], 0, stdout=ssl.DER_cert_to_PEM_cert(b"certificate"), stderr="")
+            with patch.object(certificate_trust, "_run", side_effect=[listing, public_cert]):
+                self.assertTrue(certificate_trust._nss_trusted("certutil", database, "Mesa local CA abc", b"certificate"))
+            with patch.object(certificate_trust, "_run", side_effect=[listing, public_cert]):
+                self.assertFalse(certificate_trust._nss_trusted("certutil", database, "Mesa local CA abc", b"other"))
+
+    def test_linux_finds_chrome_and_existing_firefox_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            firefox = home / ".mozilla" / "firefox"
+            profile = firefox / "profile"
+            profile.mkdir(parents=True)
+            (profile / "cert9.db").touch()
+            (firefox / "profiles.ini").write_text("[Profile0]\nIsRelative=1\nPath=profile\n", encoding="utf-8")
+            version = subprocess.CompletedProcess([], 0, stdout="Google Chrome 146.0.0.0", stderr="")
+            with patch.object(certificate_trust.shutil, "which", side_effect=lambda name: "/usr/bin/google-chrome" if name == "google-chrome" else None), \
+                 patch.object(certificate_trust, "_run", return_value=version):
+                databases = certificate_trust._linux_databases(home)
+            self.assertIn((home / ".local" / "share" / "pki" / "nssdb", True), databases)
+            self.assertIn((profile.resolve(), False), databases)
+
+    def test_macos_import_checks_trust_after_consent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "tls").mkdir()
+            (data_dir / "tls" / "ca-certificate.cer").write_bytes(b"public-ca")
+            keychain = subprocess.CompletedProcess([], 0, stdout='"/Users/example/login.keychain-db"\n', stderr="")
+            with patch.object(certificate_trust, "_platform", return_value="macos"), \
+                 patch.object(certificate_trust, "_mac_trusted", side_effect=[False, True]), \
+                 patch.object(certificate_trust, "_ask_permission", return_value=True), \
+                 patch.object(certificate_trust, "_run", return_value=keychain) as run:
+                self.assertTrue(certificate_trust.setup_desktop_trust(data_dir))
+                self.assertEqual(run.call_args.args[0][1:4], ["add-trusted-cert", "-r", "trustRoot"])
+
+    def test_failed_trust_verification_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "tls").mkdir()
+            (data_dir / "tls" / "ca-certificate.cer").write_bytes(b"public-ca")
+            with patch.object(certificate_trust, "_platform", return_value="windows"), \
+                 patch.object(certificate_trust, "_windows_trusted", return_value=False), \
+                 patch.object(certificate_trust, "_ask_permission", return_value=True), \
+                 patch.object(certificate_trust, "_run"), \
+                 patch.dict(os.environ, {"SystemRoot": str(data_dir)}, clear=False):
+                with self.assertRaisesRegex(RuntimeError, "no se pudo comprobar"):
+                    certificate_trust.setup_desktop_trust(data_dir)
+
+    def test_mismatched_running_certificate_is_not_installed(self):
+        with patch.object(launcher, "verify_running_certificate", side_effect=RuntimeError("certificado incorrecto")), \
+             patch.object(certificate_trust, "setup_desktop_trust") as install, \
+             patch.object(launcher, "show_error_dialog") as dialog:
+            launcher.setup_browser_trust(Path("test"), 12345)
+            install.assert_not_called()
+            dialog.assert_called_once()
+
+    def test_running_certificate_is_verified_against_local_ca(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            data_dir = Path(tmp)
+            certificate, key = launcher.ensure_lan_certificate(data_dir, "192.168.1.20")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, key)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            errors = []
+
+            def serve_once():
+                try:
+                    with listener.accept()[0] as connection:
+                        with context.wrap_socket(connection, server_side=True) as secure:
+                            secure.recv(1024)
+                            secure.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                except (OSError, ssl.SSLError) as error:
+                    errors.append(error)
+
+            server = threading.Thread(target=serve_once)
+            server.start()
+            try:
+                launcher.verify_running_certificate(data_dir, listener.getsockname()[1])
+            finally:
+                server.join(timeout=6)
+            self.assertFalse(server.is_alive())
+            self.assertEqual(errors, [])
 
     def test_user_data_dir_honors_env_override_and_prepare_runtime_initializes_env(self):
         with tempfile.TemporaryDirectory() as tmp:

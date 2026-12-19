@@ -12,15 +12,33 @@ export type FeeSettings = {
 
 export type InventoryUnit = "g" | "ml" | "unit";
 
+export type InventoryBatch = {
+  id: number;
+  remaining: number;
+  expiresOn: string | null;
+  daysUntilExpiry: number | null;
+};
+
 export type InventoryIngredient = {
   id: string;
   name: string;
   baseUnit: InventoryUnit;
   stock: number;
+  usableStock: number;
   lowStockThreshold: number;
   averageUnitCost: number;
   stockCost: number;
   isLowStock: boolean;
+  supplierIds: string[];
+  batches: InventoryBatch[];
+};
+
+export type Supplier = {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  notes: string;
 };
 
 export type ProductRecipeLine = {
@@ -94,6 +112,7 @@ export type OrderItem = {
   readySource?: "kitchen" | "waiter" | null;
   readyBy?: string | null;
   readyAt?: string | null;
+  recentPreparationChange?: boolean;
   deliveredAt?: string | null;
   deliveredBy?: string | null;
   prepareQrToken?: string;
@@ -202,11 +221,13 @@ export type PaymentRequestStatus = "pending" | "approved" | "rejected";
 export type GuestReceiptSnapshot = {
   documentTitle: string;
   fiscalNotice: string;
-  issuedAt: string;
-  location: { floorName: string; tableName: string };
-  exchangeRate: { usdToCrc: string | null; source: string; updatedAt: string | null };
-  business: { name: string; cedulaJuridica: string; address: string; phone: string; email: string };
+  issuedAt?: string;
+  location?: { floorName: string; tableName: string };
+  exchangeRate?: { usdToCrc: string | null; source: string; updatedAt: string | null };
+  business: { name: string; cedulaJuridica: string; address: string; phone: string; email: string; logoUrl?: string };
+  tableName?: string;
   orders: {
+    id?: string;
     customer: string;
     tableName: string;
     seatIndex: number | null;
@@ -219,9 +240,10 @@ export type GuestReceiptSnapshot = {
     total: string;
     items: { name: string; quantity: number; unitPrice: string; lineTotal: string }[];
   }[];
-  payments: { method: string; customer: string; amount: string; createdAt: string }[];
+  payments: { method: string; customer: string; amount: string; createdAt: string; details?: Record<string, string> }[];
   summary: { subtotal: string; taxAmount: string; serviceChargeAmount: string; total: string; paid: string; balanceDue: string };
   footer: string;
+  paperWidth?: "58" | "80" | "a4";
 };
 
 export type GuestPaymentReceipt = {
@@ -243,6 +265,7 @@ export type GuestPaymentRequestStatus = {
 };
 
 export type PaymentRequestRecord = GuestPaymentRequestStatus & {
+  cashDetails?: { amountReceived?: string; change?: string } | null;
   floorId: string;
   floorName: string;
   tableId: number;
